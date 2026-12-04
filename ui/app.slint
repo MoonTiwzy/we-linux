@@ -458,6 +458,9 @@ export component AppWindow inherits Window {
                 y: 3px;
                 height: 13px;
                 spacing: 4px;
+                // As wide as its text: stretched over the bar, the text's area took every
+                // double click on the bar's upper half.
+                alignment: start;
                 opacity: status-ta.has-hover ? 1 : root.status-shown ? 0.7 : 0;
                 animate opacity { duration: 200ms; easing: ease; }
                 Rectangle {
