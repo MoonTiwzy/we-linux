@@ -827,7 +827,7 @@ mod tests {
     #[ignore = "needs Steam running and signed in"]
     fn live_steam_is_read_as_this_binding_expects() {
         super::super::init_env();
-        let mut steam = Steam::open().expect("a session");
+        let mut steam = super::super::open_workshop().expect("a session");
         assert!(steam.running());
         let mut q = query(Sort::Vote);
         q.groups = vec![vec!["Scene".into()], vec!["Everyone".into()]];

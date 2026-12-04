@@ -3,7 +3,7 @@
 //! the window opens instead.
 
 use crate::stage::{self, Asked, Phase};
-use crate::steam::{self, Sort, Workshop};
+use crate::steam::{self, Sort};
 use crate::units::megabytes;
 use crate::{desktop, engine, library, logs};
 
@@ -69,6 +69,13 @@ pub fn run() -> Option<i32> {
         }
     };
     Some(match args.first()?.as_str() {
+        "--steam-worker" => {
+            if let Err(e) = steam::serve_flatpak() {
+                eprintln!("Steam worker: {e}");
+                return Some(1);
+            }
+            0
+        }
         "daemon" => {
             engine::run_daemon();
             0
@@ -370,7 +377,7 @@ pub fn run() -> Option<i32> {
                 trend_days,
                 author: 0,
             };
-            match steam::Steam::open().and_then(|mut steam| steam.query(&query)) {
+            match steam::open_workshop().and_then(|mut steam| steam.query(&query)) {
                 Ok(page) => {
                     for e in &page.entries {
                         say!("{}\t{} MB\t+{}\t{}", e.id, (e.size >> 20).max(1), e.up, e.title);
@@ -389,7 +396,7 @@ pub fn run() -> Option<i32> {
                 eprintln!("{USAGE}");
                 return Some(2);
             }
-            let mut steam = match steam::Steam::open() {
+            let mut steam = match steam::open_workshop() {
                 Ok(steam) => steam,
                 Err(e) => {
                     eprintln!("we-linux: {e}");

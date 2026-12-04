@@ -9,7 +9,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-use super::{Entry, Error, ItemState, PAGE_SIZE, Page, Persona, Progress, Query, Steam, Vote, Workshop};
+use super::{Entry, Error, ItemState, PAGE_SIZE, Page, Persona, Progress, Query, Vote, Workshop};
 use crate::lang::t;
 
 /// How long after a failed start Steam is looked for again.
@@ -97,9 +97,9 @@ pub enum Reply {
 
 type Say<'a> = &'a mut dyn FnMut(Reply);
 
-pub(super) struct Worker<W, O> {
+pub(super) struct Worker<O> {
     open: O,
-    steam: Option<W>,
+    steam: Option<Box<dyn Workshop>>,
     retry_at: Instant,
     /// The last reason given for having no session.
     said: Option<String>,
@@ -116,7 +116,7 @@ pub(super) struct Worker<W, O> {
     looked: Instant,
 }
 
-impl<W: Workshop, O: FnMut() -> Result<W, Error>> Worker<W, O> {
+impl<O: FnMut() -> Result<Box<dyn Workshop>, Error>> Worker<O> {
     pub(super) fn new(open: O, now: Instant) -> Self {
         Self {
             open,
@@ -363,7 +363,7 @@ pub fn spawn(reply: impl Fn(Reply) + Send + 'static) -> Sender<Command> {
         .name("steam".into())
         .spawn(move || {
             let mut say = |r: Reply| reply(r);
-            let mut worker = Worker::new(Steam::open, Instant::now());
+            let mut worker = Worker::new(super::open_workshop, Instant::now());
             loop {
                 worker.connect(Instant::now(), &mut say);
                 let command = match worker.next_pending() {
@@ -391,12 +391,12 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    type Open = Box<dyn FnMut() -> Result<Fake, Error>>;
+    type Open = Box<dyn FnMut() -> Result<Box<dyn Workshop>, Error>>;
 
     /// A worker on a fake Steam, with its own clock.
     struct Bed {
         world: Rc<RefCell<World>>,
-        worker: Worker<Fake, Open>,
+        worker: Worker<Open>,
         now: Instant,
         /// What was said as the thread started.
         first: Vec<Reply>,
@@ -406,7 +406,7 @@ mod tests {
         fn new(world: World) -> Self {
             let world = Rc::new(RefCell::new(world));
             let opened = world.clone();
-            let open: Open = Box::new(move || Fake::open(&opened));
+            let open: Open = Box::new(move || Ok(Box::new(Fake::open(&opened)?)));
             let now = Instant::now();
             let mut bed = Self { world, worker: Worker::new(open, now), now, first: Vec::new() };
             bed.first = bed.step(None);

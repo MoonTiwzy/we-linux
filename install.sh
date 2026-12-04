@@ -32,6 +32,20 @@ command -v cargo >/dev/null || { echo "cargo is needed: https://rustup.rs" >&2; 
 say "building we-linux"
 cargo build --release --manifest-path "$here/Cargo.toml"
 install -Dm755 "$here/target/release/we-linux" "$prefix/bin/we-linux"
+# The Steamworks-only process must be executable inside a Flatpak Steam.
+flatpak_steam="$HOME/.var/app/com.valvesoftware.Steam"
+if [[ -d "$flatpak_steam" && "$prefix" == "$HOME/.local" ]]; then
+    helper_dir="$flatpak_steam/data/we-linux"
+    mkdir -p "$helper_dir"
+    # Rename into place so updating does not overwrite a running helper.
+    staged=$(mktemp "$helper_dir/.we-linux.XXXXXX")
+    install -m755 "$here/target/release/we-linux" "$staged"
+    mv -f "$staged" "$helper_dir/we-linux"
+    local_api="${XDG_DATA_HOME:-$HOME/.local/share}/we-linux/libsteam_api.so"
+    if [[ -f "$local_api" && ! -e "$helper_dir/libsteam_api.so" ]]; then
+        install -m644 "$local_api" "$helper_dir/libsteam_api.so"
+    fi
+fi
 install -Dm644 "$here/assets/we-linux.desktop" "$prefix/share/applications/we-linux.desktop"
 install -Dm644 "$here/assets/we-linux.svg" "$prefix/share/icons/hicolor/scalable/apps/we-linux.svg"
 

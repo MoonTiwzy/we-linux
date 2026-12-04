@@ -13,13 +13,14 @@
 //!   notices Steam going away and coming back, and watches downloads.
 
 mod flat;
+mod flatpak;
 mod sdk;
 mod worker;
 
 #[cfg(test)]
 mod fake;
 
-pub use flat::Steam;
+pub use flatpak::{open as open_workshop, serve as serve_flatpak};
 pub use worker::{Command, Reply, spawn};
 
 pub const APP: u32 = 431960;
@@ -27,7 +28,7 @@ pub const APP: u32 = 431960;
 pub const PAGE_SIZE: u32 = 50;
 
 /// How the workshop sorts: an order over everything, or a list of the user's own.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sort {
     Trend,
     Vote,
@@ -44,7 +45,7 @@ pub enum Sort {
     VotedUp,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Query {
     pub sort: Sort,
     pub text: String,
@@ -60,7 +61,7 @@ pub struct Query {
     pub author: u32,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub id: u64,
     pub title: String,
@@ -74,14 +75,14 @@ pub struct Entry {
     pub owner: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Page {
     pub entries: Vec<Entry>,
     pub total: u32,
 }
 
 /// An item's `EItemState`, as Steam tells it.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct ItemState(pub u32);
 
 impl ItemState {
@@ -114,7 +115,7 @@ impl ItemState {
 }
 
 /// How far an item's download is.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Progress {
     pub state: ItemState,
     pub done: u64,
@@ -122,7 +123,7 @@ pub struct Progress {
 }
 
 /// The user's vote on an item.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Vote {
     Up,
     Down,
@@ -141,7 +142,7 @@ impl Vote {
 }
 
 /// A Steam user as the details panel shows them.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub struct Persona {
     pub name: String,
     /// 32x32 RGBA, when Steam has it.
@@ -149,7 +150,7 @@ pub struct Persona {
 }
 
 /// Why Steam did not do what it was asked.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq)]
 pub enum Error {
     /// There is no session: no usable libsteam_api.so, or Steam not running
     /// or not signed in. Says which, in words.
@@ -211,7 +212,7 @@ impl std::fmt::Display for Error {
     }
 }
 
-/// What the program asks of Steam. [`Steam`] is the real one; tests drive
+/// What the program asks of Steam. [`flat::Steam`] is the real one; tests drive
 /// the worker with a fake.
 pub trait Workshop {
     /// Let Steam deliver what it has for us.

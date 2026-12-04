@@ -76,6 +76,10 @@ One command builds WE Linux and the renderer and puts `we-linux` and `wepaper` i
 build tools; if the renderer does not build, the script prints the package list for Arch,
 Fedora and Debian. The whole build takes about two minutes.
 
+If you use Steam from Flathub, start it once before running the default user install above.
+The installer puts a copy of WE Linux in Steam’s app data so the Workshop connection can run
+inside the Steam instance. The window and wallpaper renderer still run on the host.
+
 Web wallpapers are a plugin of the renderer (`wepaper-web`), built when GTK 4, WebKitGTK 6 and
 gtk4-layer-shell are installed; `./install.sh --no-web` leaves it out.
 The renderer is the commit `flake.lock` names, the same one the Nix package is built with: a
