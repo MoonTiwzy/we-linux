@@ -9,6 +9,7 @@ use std::process::{Child, ChildStdout, Command, Stdio};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use super::{Error, ItemState, Page, Persona, Progress, Query, Vote, Workshop, flat::Steam};
+use crate::lang::t;
 const APP: &str = "com.valvesoftware.Steam";
 
 pub fn open() -> Result<Box<dyn Workshop>, Error> {
@@ -23,7 +24,9 @@ pub fn open() -> Result<Box<dyn Workshop>, Error> {
     if !list.status.success() {
         return Ok(Box::new(Steam::open()?));
     }
-    let mut reason = Error::Gone;
+    // No instance has the client in it: Steam is not running, in the words a session
+    // with a Steam of the system has for it.
+    let mut reason = Error::Unavailable(t("Steam is not running", "Steam не запущен").to_owned());
     for row in String::from_utf8_lossy(&list.stdout).lines() {
         let mut cols = row.split_whitespace();
         let Some(instance) = cols.next() else { continue };
@@ -77,13 +80,23 @@ struct Connection {
 }
 
 impl Connection {
-    fn read<T: DeserializeOwned>(&mut self) -> Result<T, Error> {
+    /// The worker's next line: None once it has left.
+    fn line(&mut self) -> Option<String> {
         let mut line = String::new();
-        if self.replies.read_line(&mut line).map_err(|_| Error::Gone)? == 0 {
-            return Err(Error::Gone);
+        match self.replies.read_line(&mut line) {
+            Ok(read) if read > 0 => Some(line),
+            _ => None,
         }
-        serde_json::from_str(&line).map_err(|e| Error::Unavailable(e.to_string()))?
     }
+
+    fn read<T: DeserializeOwned>(&mut self) -> Result<T, Error> {
+        answer(&self.line().ok_or(Error::Gone)?)
+    }
+}
+
+/// What a line of the worker's says.
+fn answer<T: DeserializeOwned>(line: &str) -> Result<T, Error> {
+    serde_json::from_str(line).map_err(|e| Error::Unavailable(e.to_string()))?
 }
 
 impl Drop for Connection {
@@ -97,19 +110,37 @@ struct Remote(RefCell<Connection>);
 
 impl Remote {
     fn start(instance: &str, home: &Path, helper: &Path) -> Result<Self, Error> {
-        let mut child = Command::new("flatpak")
+        let child = Command::new("flatpak")
             .args(["enter", instance, "env"])
             .arg(format!("HOME={}", home.display()))
-            .arg(format!("LANG={}", if crate::lang::russian() { "ru_RU.UTF-8" } else { "C" }))
             .arg(helper)
             .arg("--steam-worker")
+            // `flatpak enter` gives next to no environment: the worker is told the
+            // window's language here, there is no locale for it to read.
+            .arg(if crate::lang::russian() { "ru" } else { "en" })
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| Error::Unavailable(e.to_string()))?;
+        Self::over(child)
+    }
+
+    /// The session a started worker has: it says first whether it has one. A worker
+    /// that says nothing did not start: `flatpak enter` was refused, or the helper
+    /// does not run in there.
+    fn over(mut child: Child) -> Result<Self, Error> {
         let replies = BufReader::new(child.stdout.take().unwrap());
         let mut connection = Connection { child, replies };
-        connection.read::<()>()?;
+        let Some(hello) = connection.line() else {
+            return Err(Error::Unavailable(
+                t(
+                    "the helper WE Linux runs inside Flatpak Steam did not start",
+                    "помощник, которого WE Linux запускает внутри Flatpak Steam, не запустился",
+                )
+                .to_owned(),
+            ));
+        };
+        answer::<()>(&hello)?;
         Ok(Self(RefCell::new(connection)))
     }
 
@@ -120,8 +151,8 @@ impl Remote {
     }
 }
 
-pub fn serve() -> io::Result<()> {
-    crate::lang::set_russian(crate::lang::system_is_russian());
+pub fn serve(russian: bool) -> io::Result<()> {
+    crate::lang::set_russian(russian);
     let mut out = io::BufWriter::new(io::stdout().lock());
     // Steam also starts auxiliary Flatpak instances. Only use the one in
     // which the Steam client itself is visible.
@@ -227,5 +258,37 @@ mod tests {
         assert_eq!(serde_json::from_str::<Result<bool, Error>>(&lines.next().unwrap()).unwrap(), Ok(true));
         assert!(lines.next().is_none());
         assert_eq!(world.borrow().calls, ["subscribe 10"]);
+    }
+
+    /// A worker played by the shell: it says what the script does.
+    fn worker(script: &str) -> Child {
+        Command::new("sh")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("a shell")
+    }
+
+    #[test]
+    fn a_helper_that_did_not_start_is_said_so() {
+        let silent = Remote::over(worker("exit 1")).err().expect("no session");
+        assert_eq!(silent.to_string(), "the helper WE Linux runs inside Flatpak Steam did not start");
+        // One that started where the client is not is an instance to pass over, not a reason.
+        let elsewhere = Remote::over(worker(r#"echo '{"Err":"Gone"}'"#)).err();
+        assert_eq!(elsewhere, Some(Error::Gone));
+        let refused =
+            Remote::over(worker(r#"echo '{"Err":{"Unavailable":"Steam is not signed in"}}'"#)).err();
+        assert_eq!(refused, Some(Error::Unavailable("Steam is not signed in".into())));
+    }
+
+    #[test]
+    fn a_worker_that_left_is_a_steam_that_went_away() {
+        let script = r#"echo '{"Ok":null}'; read asked; echo '{"Ok":true}'"#;
+        let mut steam = Remote::over(worker(script)).expect("a session");
+        assert!(steam.running());
+        assert!(!steam.running());
+        assert_eq!(steam.vote(10), Err(Error::Gone));
+        assert!(steam.subscribed().is_empty());
     }
 }

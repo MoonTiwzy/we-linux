@@ -70,7 +70,7 @@ pub fn run() -> Option<i32> {
     };
     Some(match args.first()?.as_str() {
         "--steam-worker" => {
-            if let Err(e) = steam::serve_flatpak() {
+            if let Err(e) = steam::serve_flatpak(args.get(1).is_some_and(|language| language == "ru")) {
                 eprintln!("Steam worker: {e}");
                 return Some(1);
             }
