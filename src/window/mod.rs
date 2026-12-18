@@ -59,7 +59,7 @@ mod wiring;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use slint::{ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use we_linux_ui::{AppWindow, Item, L, PlaylistEntry, Theme};
@@ -78,7 +78,7 @@ use settings::Language;
 use subscriptions::Unsubscribing;
 
 use crate::lang::{self, t};
-use crate::previews::Previews;
+use crate::previews::{self, Previews};
 use crate::steam::{self, Command};
 use crate::{desktop, engine, library, log, tf};
 
@@ -101,6 +101,9 @@ pub(super) struct App {
     /// The question before unsubscribing, while it is asked.
     unsubscribing: Option<Unsubscribing>,
     device_editor: device_editor::Editor,
+    /// Single coalesced timer driving both animated grid cells and the side panel.
+    anim_timer: Timer,
+    anim_next_due: Option<Instant>,
 }
 
 impl App {
@@ -164,6 +167,7 @@ impl App {
 /// Open the window and run it until it closes.
 pub fn run() -> Result<(), slint::PlatformError> {
     log::as_role("window");
+    previews::tune_allocator();
     // A wallpaper is set and nothing shows it (the daemon was not started
     // with the session, or went away): it comes back with the window.
     if desktop::current().is_some()
@@ -211,6 +215,8 @@ pub fn run() -> Result<(), slint::PlatformError> {
         language: Language::picked(language.clone()),
         unsubscribing: None,
         device_editor: device_editor::Editor::default(),
+        anim_timer: Timer::default(),
+        anim_next_due: None,
     });
 
     let start_monitors = Timer::default();
@@ -238,7 +244,10 @@ pub fn run() -> Result<(), slint::PlatformError> {
 
     let _shown = debug::apply(&ui, &start_monitors);
     wiring::wire(&ui);
-    let _follow = desk::follow();
+    slot::with(|app| {
+        app.sync_animations();
+        app.arm_follow();
+    });
 
     let result = ui.run();
     slot::with(|app| {

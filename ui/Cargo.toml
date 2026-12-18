@@ -12,4 +12,5 @@ accessibility = ["slint/accessibility"]
 slint.workspace = true
 
 [build-dependencies]
-slint-build = "1.18"
+# Desktop uses system fonts at run time, not embedded MCU bitmap fonts/textures.
+slint-build = { version = "1.18", default-features = false, features = ["compat-1-18"] }

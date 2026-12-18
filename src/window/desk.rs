@@ -21,12 +21,20 @@ use crate::previews::{rgba_to_rgb_buffer, trim_heap};
 use crate::{desktop, engine, tf};
 
 /// Metadata fingerprint of `desktop.json` (`mtime`, byte length, inode) so the
-/// 700ms poll skips reading and parsing JSON while the file is unchanged.
+/// poll skips reading and parsing JSON while the file is unchanged.
 type FileStamp = Option<(SystemTime, u64, u64)>;
 
 /// Delay before releasing the blurred backdrop after `MonitorPanel` closes
 /// (longer than its 200ms fade-out animation in `ui/monitors.slint`).
 const BACKDROP_CLEAR_DELAY: Duration = Duration::from_millis(250);
+/// Poll interval for `desktop.json` while an apply toast, overlay, or backdrop is active.
+const FOLLOW_ACTIVE_INTERVAL: Duration = Duration::from_millis(700);
+/// Slower idle poll interval when no apply or overlay transition is in flight.
+const FOLLOW_IDLE_INTERVAL: Duration = Duration::from_millis(1500);
+
+fn follow_interval(active: bool) -> Duration {
+    if active { FOLLOW_ACTIVE_INTERVAL } else { FOLLOW_IDLE_INTERVAL }
+}
 
 fn file_stamp(path: &Path) -> FileStamp {
     let meta = std::fs::metadata(path).ok()?;
@@ -47,6 +55,8 @@ pub(super) struct Desk {
     backdrop_set: bool,
     /// Clears `ui.backdrop` shortly after `monitors_open` turns false.
     backdrop_clear: Timer,
+    /// Adaptive single-shot poll for desktop state and overlay animation sync.
+    follow_timer: Timer,
 }
 
 /// The window behind a panel over it, blurred and downscaled to quarter size in
@@ -87,6 +97,7 @@ impl Desk {
             monitors_on_start: true,
             backdrop_set: false,
             backdrop_clear: Timer::default(),
+            follow_timer: Timer::default(),
         }
     }
 
@@ -133,17 +144,18 @@ impl Desk {
     }
 }
 
-/// The wallpaper can change from outside (the command line, the playlist):
-/// the window follows it while this timer lives.
-pub(super) fn follow() -> Timer {
-    let timer = Timer::default();
-    timer.start(TimerMode::Repeated, Duration::from_millis(700), || {
-        slot::try_with(|app| app.follow_desktop());
-    });
-    timer
-}
-
 impl App {
+    /// Arm the single-shot desktop-follow poll at 700ms while active (toast,
+    /// backdrop, or overlay) and 1500ms while idle.
+    pub(super) fn arm_follow(&mut self) {
+        let active = self.desk.backdrop_set
+            || self.ui().is_some_and(|ui| ui.get_toast_shown())
+            || self.animations_paused();
+        self.desk.follow_timer.start(TimerMode::SingleShot, follow_interval(active), || {
+            slot::try_with(App::follow_desktop);
+        });
+    }
+
     /// "Применить", and a click on a wallpaper that is here: on the desktop
     /// (or the monitor chosen) it goes.
     pub(super) fn apply(&mut self) {
@@ -172,9 +184,10 @@ impl App {
         self.desk.desktop_stamp = file_stamp(&desktop::desktop_file());
         self.refresh_marks();
         self.show_monitors();
+        self.arm_follow();
     }
 
-    /// The timer of `follow`: what was set is followed until it shows, and
+    /// The timer of `arm_follow`: what was set is followed until it shows, and
     /// a wallpaper changed from outside is marked.
     fn follow_desktop(&mut self) {
         self.progress_tick();
@@ -194,6 +207,7 @@ impl App {
                 self.show_monitors();
             }
         }
+        self.arm_follow();
     }
 
     /// "Открыть обои": a wallpaper folder, a video or a picture from the disk.
@@ -225,6 +239,7 @@ impl App {
                 }
                 self.refresh_marks();
                 self.show_monitors();
+                self.arm_follow();
             }
             Ok(None) => {}
             Err(e) => self.warn(tf!("That did not work: {e}", "Не получилось: {e}")),
@@ -364,6 +379,7 @@ impl App {
             ui.set_monitors_open(false);
             self.schedule_backdrop_clear();
             self.sync_animations();
+            self.arm_follow();
             return;
         }
         self.blur_backdrop();
@@ -380,6 +396,7 @@ impl App {
         }
         ui.set_monitors_open(true);
         self.sync_animations();
+        self.arm_follow();
     }
 
     fn schedule_backdrop_clear(&mut self) {
@@ -487,5 +504,11 @@ mod tests {
         assert_ne!(s1, s2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn follow_interval_slows_down_when_idle() {
+        assert_eq!(follow_interval(true), Duration::from_millis(700));
+        assert_eq!(follow_interval(false), Duration::from_millis(1500));
     }
 }

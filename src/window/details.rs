@@ -2,28 +2,34 @@
 //! it is animated), what the workshop says of it, and its buttons. Its
 //! properties and presets are properties.rs.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use slint::{Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
+use slint::{Image, ModelRc, SharedString, VecModel};
 
+use super::App;
 use super::card::Card;
+use super::grid::MIN_ANIM_TICK;
 use super::listing::votes;
 use super::tags::{TYPES, label_of, tag_label};
-use super::{App, slot};
 use crate::desktop;
 use crate::lang::t;
-use crate::previews::{Decoded, Job, trim_heap};
+use crate::previews::{Decoded, Job, Previews, trim_heap};
 use crate::steam::Command;
 use crate::units::megabytes;
 
 /// The selected item's animated preview: frames with their delays, the one
-/// showing, and the timer that turns them.
+/// showing, and when the next frame is due (driven by `App::anim_timer`).
 #[derive(Default)]
 pub(super) struct Details {
     frames: Vec<(Image, u32)>,
     frame: usize,
-    frame_timer: Timer,
+    due: Option<Instant>,
     generation: u64,
+    /// True while a `large: true, animate: true` decode is in flight.
+    animate_pending: bool,
+    /// True when animated frames were evicted or deferred while paused, so
+    /// unpausing re-requests animation without flickering frame 0.
+    animated_evicted: bool,
 }
 
 /// The tags that say what an item is rather than what it shows: the panel
@@ -73,41 +79,57 @@ fn pill_rows(pills: Vec<String>, room: usize) -> Vec<Vec<String>> {
 impl Details {
     /// No picture plays.
     fn stop(&mut self) {
-        self.frame_timer.stop();
+        self.due = None;
+        self.animate_pending = false;
+        self.animated_evicted = false;
         if !self.frames.is_empty() {
             self.frames.clear();
             trim_heap();
         }
     }
 
-    pub(super) fn pause_frames(&mut self) {
-        self.frame_timer.stop();
+    pub(super) fn earliest_due(&self) -> Option<Instant> {
+        self.due
     }
 
-    pub(super) fn resume_frames(&mut self) {
-        if self.frames.len() > 1 && !self.frame_timer.running() {
-            let delay = self.frames.get(self.frame).map_or(33, |(_, d)| (*d).max(33));
-            self.arm(delay);
+    /// Drop buffered animation frames while paused, preserving frame 0 on `ui.sel_image`.
+    /// Returns true if frame buffers were released.
+    pub(super) fn evict_frames(&mut self, previews: &Previews, sel_loaded: bool) -> bool {
+        self.due = None;
+        let had_frames = !self.frames.is_empty();
+        if self.frames.len() > 1 {
+            self.animated_evicted = true;
         }
+        self.frames.clear();
+        if self.animate_pending {
+            self.animate_pending = false;
+            self.animated_evicted = true;
+            if sel_loaded {
+                self.generation = previews.next_large_generation();
+            }
+        }
+        had_frames
     }
 
-    /// The next frame, and how long it shows.
-    fn turn(&mut self) -> Option<(Image, u32)> {
-        if self.frames.is_empty() {
+    pub(super) fn take_evicted(&mut self) -> bool {
+        std::mem::take(&mut self.animated_evicted)
+    }
+
+    /// Advance the side-panel frame when due within `horizon`, returning the
+    /// next image to display.
+    pub(super) fn turn_if_due(
+        &mut self,
+        now: Instant,
+        horizon: Instant,
+        min_tick: Duration,
+    ) -> Option<Image> {
+        if self.frames.len() <= 1 || !self.due.is_some_and(|due| due <= horizon) {
             return None;
         }
         self.frame = (self.frame + 1) % self.frames.len();
-        Some(self.frames[self.frame].clone())
-    }
-
-    fn arm(&mut self, delay: u32) {
-        self.frame_timer.start(
-            TimerMode::SingleShot,
-            Duration::from_millis(u64::from(delay.max(33))),
-            || {
-                slot::try_with(|app| app.next_frame());
-            },
-        );
+        let (image, delay) = self.frames[self.frame].clone();
+        self.due = Some(now + Duration::from_millis(u64::from(delay)).max(min_tick));
+        Some(image)
     }
 }
 
@@ -124,6 +146,7 @@ impl App {
             ui.set_sel_image(Image::default());
             self.details.generation = self.previews.next_large_generation();
             self.details.stop();
+            self.arm_animations();
             return;
         };
         let dir = self.dir_of(&card);
@@ -193,12 +216,16 @@ impl App {
         let generation = self.previews.next_large_generation();
         self.details.generation = generation;
         self.details.stop();
+        self.arm_animations();
         ui.set_sel_image(Image::default());
         ui.set_sel_loaded(false);
         let Some(source) = card.picture.source() else {
             return;
         };
-        self.previews.request(Job { id: card.id, source, size: 300, generation, large: true, animate: true });
+        let animate = !self.animations_paused();
+        self.details.animate_pending = animate;
+        self.details.animated_evicted = !animate;
+        self.previews.request(Job { id: card.id, source, size: 260, generation, large: true, animate });
     }
 
     /// The selected wallpaper's picture; an animated one plays, as in the
@@ -207,6 +234,7 @@ impl App {
         if picture.generation != self.details.generation {
             return;
         }
+        self.details.animate_pending = false;
         let (Some(ui), Some(card)) = (self.ui(), self.grid.selected_card()) else {
             return;
         };
@@ -217,35 +245,52 @@ impl App {
         ui.set_sel_loaded(true);
         let paused = self.animations_paused();
         let details = &mut self.details;
-        details.frames = std::iter::once((image, picture.delay))
-            .chain(picture.frames.into_iter().map(|(buf, delay)| (Image::from_rgb8(buf), delay)))
-            .collect();
-        details.frame = 0;
-        // The frames of the preview shown before go back to the system.
-        trim_heap();
-        if details.frames.len() > 1 {
-            // The first frame is on the screen: for its own time.
-            if !paused {
-                details.arm(picture.delay);
-            }
+        if paused {
+            details.frames.clear();
+            details.due = None;
+            details.animated_evicted = picture.animated_source || !picture.frames.is_empty();
+            trim_heap();
+            return;
+        }
+        let upgrade_static = details.take_evicted() && picture.frames.is_empty() && picture.animated_source;
+        if !picture.frames.is_empty() {
+            details.frames = std::iter::once((image, picture.delay))
+                .chain(picture.frames.into_iter().map(|(buf, delay)| (Image::from_rgb8(buf), delay)))
+                .collect();
+            details.frame = 0;
+            details.due =
+                Some(Instant::now() + Duration::from_millis(u64::from(picture.delay)).max(MIN_ANIM_TICK));
+            // The frames of the preview shown before go back to the system.
+            trim_heap();
+            self.arm_animations();
         } else {
             details.frames.clear();
+            details.due = None;
+            trim_heap();
+            if upgrade_static {
+                details.animated_evicted = true;
+                self.resume_details_animation();
+            }
+            self.arm_animations();
         }
     }
 
-    /// Show the next frame of the selected item's preview and arm the timer for the one after.
-    fn next_frame(&mut self) {
-        if self.animations_paused() {
-            self.details.pause_frames();
+    /// Re-request animation frames for the selected wallpaper after an overlay
+    /// closes, keeping frame 0 visible on `ui.sel_image` in the meantime.
+    pub(super) fn resume_details_animation(&mut self) {
+        if !self.details.take_evicted() {
             return;
         }
-        let Some((image, delay)) = self.details.turn() else {
+        let Some(card) = self.grid.selected_card() else {
             return;
         };
-        if let Some(ui) = self.ui() {
-            ui.set_sel_image(image);
-        }
-        self.details.arm(delay);
+        let Some(source) = card.picture.source() else {
+            return;
+        };
+        let generation = self.previews.next_large_generation();
+        self.details.generation = generation;
+        self.details.animate_pending = true;
+        self.previews.request(Job { id: card.id, source, size: 260, generation, large: true, animate: true });
     }
 
     /// The thumbs under the rating.
@@ -347,5 +392,34 @@ mod tests {
             [strings(&["Landscape"]), strings(&["HDR"])]
         );
         assert!(pill_rows(Vec::new(), 300).is_empty());
+    }
+
+    #[test]
+    fn details_eviction_clears_frames_and_marks_resume() {
+        let previews = Previews::new(|_| {});
+        let now = Instant::now();
+        let mut details = Details {
+            frames: vec![(Image::default(), 50), (Image::default(), 50)],
+            frame: 0,
+            due: Some(now),
+            generation: 1,
+            animate_pending: false,
+            animated_evicted: false,
+        };
+        // Turning within horizon advances frame and schedules next due floored at min_tick.
+        assert!(
+            details.turn_if_due(now, now + Duration::from_millis(12), Duration::from_millis(50)).is_some()
+        );
+        assert_eq!(details.frame, 1);
+        assert!(details.earliest_due().unwrap() >= now + Duration::from_millis(50));
+
+        // Eviction drops buffered frames, clears due, and marks resume once.
+        assert!(details.evict_frames(&previews, true));
+        assert!(details.frames.is_empty());
+        assert!(details.earliest_due().is_none());
+        assert!(details.take_evicted());
+        assert!(!details.take_evicted());
+        // Calling evict again while empty is a no-op.
+        assert!(!details.evict_frames(&previews, true));
     }
 }

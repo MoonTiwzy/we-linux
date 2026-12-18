@@ -75,7 +75,7 @@ export component Tile inherits Rectangle {
             image-fit: fill;
         }
     }
-    Busy {
+    if root.item.state > 0: Busy {
         state: root.item.state;
         text: root.item.state-text;
         spinner: min(root.height * 0.3, 48px);

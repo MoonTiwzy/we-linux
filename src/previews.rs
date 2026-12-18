@@ -2,10 +2,12 @@
 //! few worker threads, kept in a cache directory. A job that is no longer
 //! wanted (the page changed) is dropped before it starts.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::collections::VecDeque;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use slint::{Rgb8Pixel, SharedPixelBuffer};
 
@@ -44,10 +46,45 @@ pub struct Decoded {
     pub frames: Vec<(SharedPixelBuffer<Rgb8Pixel>, u32)>,
 }
 
+struct Queue {
+    jobs: VecDeque<Job>,
+    closed: bool,
+}
+
 pub struct Previews {
-    jobs: Sender<Job>,
+    queue: Arc<Mutex<Queue>>,
+    wake: Arc<Condvar>,
+    in_flight: Arc<AtomicUsize>,
     pub generation: Arc<AtomicU64>,
     pub large_generation: Arc<AtomicU64>,
+}
+
+impl Drop for Previews {
+    fn drop(&mut self) {
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        queue.closed = true;
+        drop(queue);
+        self.wake.notify_all();
+    }
+}
+
+/// Configure glibc malloc before spawning worker threads so large image
+/// buffers (`>= 64 KiB`) use direct `mmap`/`munmap` instead of fragmenting
+/// per-thread heap arenas.
+pub fn tune_allocator() {
+    #[cfg(target_env = "gnu")]
+    {
+        const M_MMAP_THRESHOLD: i32 = -3;
+        const M_ARENA_MAX: i32 = -8;
+        unsafe extern "C" {
+            fn mallopt(param: i32, value: i32) -> i32;
+        }
+        // SAFETY: standard glibc allocator hints called once at GUI startup before worker threads spawn.
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 64 * 1024);
+            mallopt(M_ARENA_MAX, 2);
+        }
+    }
 }
 
 /// Ask glibc to return freed heap pages (decoded frames, backdrops) to the OS.
@@ -57,6 +94,7 @@ pub fn trim_heap() {
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> i32;
         }
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused free chunks.
         unsafe {
             malloc_trim(0);
         }
@@ -70,24 +108,34 @@ fn cache_dir() -> PathBuf {
         .join("we-linux/previews")
 }
 
+/// Read a file into a reusable scratch buffer to avoid allocating a fresh `Vec` per job.
+fn read_file_into(path: &Path, buf: &mut Vec<u8>) -> Result<(), String> {
+    buf.clear();
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    if let Ok(meta) = file.metadata()
+        && let Ok(len) = usize::try_from(meta.len())
+    {
+        buf.reserve(len);
+    }
+    file.read_to_end(buf).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 /// A workshop preview as Steam has it (a 192-512 px GIF or JPEG; its image
 /// server only pads on request, it does not scale up), cached by item id and
 /// by its URL: an item whose preview was changed has another.
-fn fetch(url: &str, id: u64) -> Result<Vec<u8>, String> {
+fn fetch_into(url: &str, id: u64, buf: &mut Vec<u8>) -> Result<(), String> {
     let cached = cache_dir().join(format!("{id}-{:016x}", crate::engine::fnv(url)));
-    if let Ok(bytes) = std::fs::read(&cached)
-        && !bytes.is_empty()
-    {
-        return Ok(bytes);
+    if read_file_into(&cached, buf).is_ok() && !buf.is_empty() {
+        return Ok(());
     }
-    let bytes = ureq::get(url)
-        .call()
-        .map_err(|e| e.to_string())?
-        .body_mut()
-        .with_config()
-        .limit(32 << 20)
-        .read_to_vec()
-        .map_err(|e| e.to_string())?;
+    buf.clear();
+    let mut response = ureq::get(url).call().map_err(|e| e.to_string())?;
+    response.body_mut().as_reader().take(MAX_FETCH_BYTES + 1).read_to_end(buf).map_err(|e| e.to_string())?;
+    if buf.len() as u64 > MAX_FETCH_BYTES {
+        buf.clear();
+        return Err("preview exceeds size limit".into());
+    }
     // Written whole: a grid cell and the side panel may fetch the same
     // preview at once, and neither reads half of the other's file.
     static PART: AtomicU64 = AtomicU64::new(0);
@@ -97,9 +145,9 @@ fn fetch(url: &str, id: u64) -> Result<Vec<u8>, String> {
         PART.fetch_add(1, Ordering::Relaxed)
     ));
     let _ = std::fs::create_dir_all(cache_dir());
-    if std::fs::write(&part, &bytes).and_then(|()| std::fs::rename(&part, &cached)).is_err() {
+    if std::fs::write(&part, &*buf).and_then(|()| std::fs::rename(&part, &cached)).is_err() {
         let _ = std::fs::remove_file(&part);
-        return Ok(bytes);
+        return Ok(());
     }
     // The item's earlier previews (and the ones kept by id alone before).
     let earlier = format!("{id}-");
@@ -112,21 +160,25 @@ fn fetch(url: &str, id: u64) -> Result<Vec<u8>, String> {
             }
         }
     }
-    Ok(bytes)
+    Ok(())
 }
 
 /// Worker threads decoding previews (fewer threads keep glibc per-thread arenas lean).
 const WORKERS: usize = 4;
 /// What the frames of the side panel's animated preview may take, decoded (RGB8).
-const ANIMATION_BYTES: usize = 8 << 20;
+const ANIMATION_BYTES: usize = 4 << 20;
 /// What the frames of a grid cell's may take: a screenful of cells plays (RGB8).
-const CELL_ANIMATION_BYTES: usize = 1 << 20;
-/// Cap animated cell frames so 1 MiB fits smooth playback even with large tiles.
-const CELL_ANIMATION_MAX_SIDE: u32 = 180;
+const CELL_ANIMATION_BYTES: usize = 512 << 10;
+/// Cap animated cell frames so 512 KiB fits smooth playback even with large tiles.
+const CELL_ANIMATION_MAX_SIDE: u32 = 160;
 /// Maximum GIF frames decoded per preview.
 const MAX_ANIMATION_FRAMES: usize = 60;
 /// Dark theme tile background (#222222) for compositing any translucent preview pixels.
 const BG_LUMA: u16 = 0x22;
+/// Maximum raw preview size fetched from Steam (32 MiB).
+const MAX_FETCH_BYTES: u64 = 32 << 20;
+/// Drop a worker's scratch read buffer after this long with no jobs.
+const WORKER_IDLE_SHRINK: Duration = Duration::from_secs(2);
 
 fn scale_dims(w: u32, h: u32, max_side: u32) -> (u32, u32) {
     let longest = w.max(h);
@@ -327,15 +379,15 @@ fn decode_bytes(job: &Job, bytes: &[u8], cancelled: &impl Fn() -> bool) -> Resul
     })
 }
 
-fn decode(job: &Job, cancelled: &impl Fn() -> bool) -> Result<Decoded, String> {
+fn decode(job: &Job, buf: &mut Vec<u8>, cancelled: &impl Fn() -> bool) -> Result<Decoded, String> {
     if cancelled() {
         return Err("cancelled".into());
     }
-    let bytes = match &job.source {
-        Source::Url(url) => fetch(url, job.id)?,
-        Source::File(path) => std::fs::read(path).map_err(|e| e.to_string())?,
-    };
-    decode_bytes(job, &bytes, cancelled)
+    match &job.source {
+        Source::Url(url) => fetch_into(url, job.id, buf)?,
+        Source::File(path) => read_file_into(path, buf)?,
+    }
+    decode_bytes(job, buf, cancelled)
 }
 
 fn is_stale(job: &Job, generation: &AtomicU64, large_generation: &AtomicU64) -> bool {
@@ -347,29 +399,70 @@ fn is_stale(job: &Job, generation: &AtomicU64, large_generation: &AtomicU64) -> 
     job.generation != active
 }
 
+struct InFlightGuard<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            trim_heap();
+        }
+    }
+}
+
 impl Previews {
     pub fn new(done: impl Fn(Decoded) + Send + Sync + 'static) -> Self {
-        let (jobs, rx) = channel::<Job>();
-        let rx = Arc::new(Mutex::new(rx));
+        let queue = Arc::new(Mutex::new(Queue { jobs: VecDeque::new(), closed: false }));
+        let wake = Arc::new(Condvar::new());
+        let in_flight = Arc::new(AtomicUsize::new(0));
         let generation = Arc::new(AtomicU64::new(1));
         let large_generation = Arc::new(AtomicU64::new(1));
         let done = Arc::new(done);
         for n in 0..WORKERS {
-            let (rx, generation, large_generation, done) =
-                (rx.clone(), generation.clone(), large_generation.clone(), done.clone());
+            let (queue, wake, in_flight, generation, large_generation, done) = (
+                queue.clone(),
+                wake.clone(),
+                in_flight.clone(),
+                generation.clone(),
+                large_generation.clone(),
+                done.clone(),
+            );
             std::thread::Builder::new()
                 .name(format!("preview-{n}"))
                 .spawn(move || {
+                    let mut read_buf = Vec::new();
                     loop {
-                        let job = match rx.lock().unwrap_or_else(|e| e.into_inner()).recv() {
-                            Ok(job) => job,
-                            Err(_) => return,
+                        let job = {
+                            let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if q.closed {
+                                    break None;
+                                }
+                                if let Some(job) = q.jobs.pop_front() {
+                                    break Some(job);
+                                }
+                                if read_buf.capacity() > 0 {
+                                    let (guard, timeout) = wake
+                                        .wait_timeout(q, WORKER_IDLE_SHRINK)
+                                        .unwrap_or_else(|e| e.into_inner());
+                                    q = guard;
+                                    if timeout.timed_out() && q.jobs.is_empty() && !q.closed {
+                                        drop(q);
+                                        read_buf = Vec::new();
+                                        trim_heap();
+                                        q = queue.lock().unwrap_or_else(|e| e.into_inner());
+                                    }
+                                } else {
+                                    q = wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                                }
+                            }
                         };
+                        let Some(job) = job else {
+                            return;
+                        };
+                        let _guard = InFlightGuard(&in_flight);
                         let stale = || is_stale(&job, &generation, &large_generation);
-                        if stale() {
-                            continue;
-                        }
-                        if let Ok(decoded) = decode(&job, &stale)
+                        if !stale()
+                            && let Ok(decoded) = decode(&job, &mut read_buf, &stale)
                             && !stale()
                         {
                             done(decoded);
@@ -378,11 +471,19 @@ impl Previews {
                 })
                 .expect("preview thread");
         }
-        Self { jobs, generation, large_generation }
+        Self { queue, wake, in_flight, generation, large_generation }
     }
 
     pub fn request(&self, job: Job) {
-        let _ = self.jobs.send(job);
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if queue.closed {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        queue.jobs.push_back(job);
+        drop(queue);
+        self.wake.notify_one();
     }
 
     /// Grid jobs queued before this are dropped; returns the generation new ones carry.
@@ -526,5 +627,31 @@ mod tests {
 
         large_gen.fetch_add(1, Ordering::Relaxed);
         assert!(is_stale(&cur_large, &grid_gen, &large_gen));
+    }
+
+    #[test]
+    fn read_file_into_reuses_buffer_and_budgets_match_limits() {
+        assert_eq!(ANIMATION_BYTES, 4 << 20);
+        assert_eq!(CELL_ANIMATION_BYTES, 512 << 10);
+        assert_eq!(CELL_ANIMATION_MAX_SIDE, 160);
+
+        let dir = std::env::temp_dir().join(format!("we-linux-previews-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let first = dir.join("a.bin");
+        let second = dir.join("b.bin");
+        std::fs::write(&first, vec![7u8; 4096]).unwrap();
+        std::fs::write(&second, b"tiny").unwrap();
+
+        let mut buf = Vec::new();
+        read_file_into(&first, &mut buf).unwrap();
+        assert_eq!(buf.len(), 4096);
+        let cap_after_first = buf.capacity();
+        assert!(cap_after_first >= 4096);
+
+        read_file_into(&second, &mut buf).unwrap();
+        assert_eq!(buf, b"tiny");
+        assert_eq!(buf.capacity(), cap_after_first);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

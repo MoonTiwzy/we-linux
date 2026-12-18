@@ -1485,7 +1485,7 @@ export component AppWindow inherits Window {
                                 image-fit: contain;
                             }
                             // Over the picture itself, not the room around it.
-                            Busy {
+                            if root.sel-state > 0: Busy {
                                 property <float> fit: min(sel-picture.width / max(1px, sel-picture.source.width * 1px), sel-picture.height / max(1px, sel-picture.source.height * 1px));
                                 width: sel-picture.source.width > 0 ? sel-picture.source.width * 1px * self.fit : sel-picture.width;
                                 height: sel-picture.source.height > 0 ? sel-picture.source.height * 1px * self.fit : sel-picture.height;
