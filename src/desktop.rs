@@ -663,7 +663,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             fps: 60,
-            video_gpu: false,
+            video_gpu: true,
             audio: false,
             volume: 50,
             playback_focus: "run".into(),

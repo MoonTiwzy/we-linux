@@ -345,7 +345,7 @@ same switches and the hook:
 // ~/.config/we-linux/settings.json
 {
   "fps": 60,                 // frame rate cap
-  "video_gpu": false,        // decode scene videos on the GPU: less CPU, more video memory
+  "video_gpu": true,         // decode videos on the GPU via Vulkan Video (falls back to CPU)
   "audio": false,
   "volume": 50,
   // "Playback": "run", "mute", "pause" (that monitor), "pauseall" or "stop"
