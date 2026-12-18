@@ -258,6 +258,139 @@ pub(super) fn wanted(desktop: &Desktop, monitor: &str) -> Option<PathBuf> {
         .cloned()
 }
 
+/// Build the IPC request to show `wallpaper`. Omitting `"output"` targets every
+/// output in one command so the renderer can release the previous shared scene
+/// across all outputs before loading the replacement.
+fn show_request(wallpaper: &Path, output: Option<&str>, props: Value) -> Value {
+    match output {
+        Some(monitor) => {
+            json!({ "cmd": "show", "wallpaper": wallpaper, "output": monitor, "properties": props })
+        }
+        None => json!({ "cmd": "show", "wallpaper": wallpaper, "properties": props }),
+    }
+}
+
+/// Returns the shared target wallpaper when every live output (monitors and
+/// active devices) is switching to the exact same wallpaper and none already
+/// shows it or is marked broken.
+fn batch_show_wallpaper(
+    current_outputs: &[(String, Option<PathBuf>)],
+    desktop: &Desktop,
+    broken: &HashMap<(String, PathBuf), String>,
+) -> Option<PathBuf> {
+    if current_outputs.len() < 2 {
+        return None;
+    }
+    let mut target: Option<PathBuf> = None;
+    for (monitor, current) in current_outputs {
+        let want = wanted(desktop, monitor)?;
+        if current.as_ref() == Some(&want) {
+            return None;
+        }
+        if broken.contains_key(&(monitor.clone(), want.clone())) {
+            return None;
+        }
+        match &target {
+            None => target = Some(want),
+            Some(first) if first == &want => {}
+            Some(_) => return None,
+        }
+    }
+    target
+}
+
+/// Whether the renderer's live value for a look `key` already matches what
+/// `desired` would set (`Value::Null` resets to the renderer's plain default,
+/// and numeric values are clamped to the renderer's accepted ranges).
+fn look_value_matches(current: Option<&Value>, desired: &Value, key: &str) -> bool {
+    let Some(current) = current else {
+        return false;
+    };
+    if key == "flip" {
+        let want = match desired {
+            Value::Null => false,
+            other => match other.as_bool() {
+                Some(flag) => flag,
+                None => return false,
+            },
+        };
+        return current.as_bool() == Some(want);
+    }
+    let (plain, min, max) = match key {
+        "rate" => (1.0f64, 0.0, 8.0),
+        "volume" => (1.0, 0.0, 1.0),
+        "brightness" | "contrast" | "saturation" => (1.0, 0.0, 4.0),
+        "hue" => (0.0, -360.0, 360.0),
+        _ => return false,
+    };
+    let want = match desired {
+        Value::Null => plain,
+        other => match other.as_f64().filter(|n| n.is_finite()) {
+            Some(number) => number.clamp(min, max),
+            None => return false,
+        },
+    };
+    current.as_f64().is_some_and(|have| (have - want).abs() <= 1e-4)
+}
+
+/// Filter `desired` look entries down to the keys that actually differ from
+/// `current_look` (`outputs/<monitor>/look`). When `current_look` is
+/// unavailable, every entry is kept so older renderers still receive resets.
+fn changed_look_entries(
+    desired: &[(&'static str, Value)],
+    current_look: Option<&Value>,
+) -> Vec<(&'static str, Value)> {
+    desired
+        .iter()
+        .filter(|(key, value)| !look_value_matches(current_look.and_then(|look| look.get(*key)), value, key))
+        .cloned()
+        .collect()
+}
+
+/// Filter `desired` look entries for a batched all-outputs switch: keep any key
+/// whose live value differs on at least one output in `monitors` (or whose live
+/// look could not be read).
+fn changed_batch_look_entries(
+    desired: &[(&'static str, Value)],
+    monitors: &[String],
+    outputs_state: Option<&Value>,
+) -> Vec<(&'static str, Value)> {
+    desired
+        .iter()
+        .filter(|(key, value)| {
+            monitors.iter().any(|monitor| {
+                let current = outputs_state
+                    .and_then(|outputs| outputs.get(monitor))
+                    .and_then(|output| output.get("look"))
+                    .and_then(|look| look.get(*key));
+                !look_value_matches(current, value, key)
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Look entries asked for by `wallpaper`'s saved built-in properties.
+fn desired_look(wallpaper: &Path) -> Vec<(&'static str, Value)> {
+    let own = crate::props::own_names(wallpaper);
+    let mut values = properties_of(wallpaper);
+    values.retain(|name, _| !own.contains(name));
+    crate::props::look(&values)
+}
+
+/// Whether `outputs/<monitor>/fill` needs to be updated after `show` to match
+/// `desired_fill`. Returns `true` when live state is unavailable or differs.
+fn fill_differs(outputs_state: Option<&Value>, monitor: &str, desired_fill: &Value) -> bool {
+    outputs_state.and_then(|outputs| outputs.get(monitor)).and_then(|output| output.get("fill"))
+        != Some(desired_fill)
+}
+
+/// Fetch the full `outputs` tree at most once per reconcile round (only when
+/// at least one wallpaper switch is actually taking place).
+fn outputs_state_once(cache: &mut Option<Option<Value>>) -> Option<&Value> {
+    cache.get_or_insert_with(|| call(json!({ "cmd": "get", "path": "outputs" })).ok()).as_ref()
+}
+
 /// Core settings passed at spawn and always supported by the renderer.
 fn core_told(settings: &Settings, muted: bool) -> [(&'static str, Value); 5] {
     let cpu = settings.renderer_mode() == "cpu";
@@ -939,8 +1072,8 @@ pub fn run_daemon() {
         }
 
         SILENT.set(false);
-        // A monitor that was being given its wallpaper when the renderer hung.
-        let mut loading: Option<(String, PathBuf)> = None;
+        // Monitors that were being given a wallpaper when the renderer hung.
+        let mut loading: Option<(Vec<String>, PathBuf)> = None;
         let mut reconcile_missed = false;
         if renderer.is_some() {
             // Another program's layer went over the renderer's.
@@ -1037,44 +1170,42 @@ pub fn run_daemon() {
             if !SILENT.get() && (wake_reconcile || wake_files || wake_compositor || pictures_pending) {
                 if let Some(current_outputs) = fetch_outputs() {
                     let mut any_shown = false;
-                    for (monitor, current_wallpaper) in &current_outputs {
-                        // A renderer that hangs answers nothing more this round.
-                        if SILENT.get() {
-                            break;
-                        }
-                        // Set again while the renderer was loading: what this round read
-                        // is old, and the next round shows what was set last.
-                        if desktop::file_stamp(&desktop::desktop_file()) != d_stamp {
-                            break;
-                        }
-                        let want = wanted(&desktop, monitor);
-                        if want == *current_wallpaper {
-                            continue;
-                        }
-                        match want {
-                            Some(wallpaper) => {
-                                let key = (monitor.clone(), wallpaper.clone());
-                                if broken.contains_key(&key) {
-                                    continue;
+                    let mut outputs_state: Option<Option<Value>> = None;
+                    if let Some(wallpaper) = batch_show_wallpaper(&current_outputs, &desktop, &broken) {
+                        if !SILENT.get() && desktop::file_stamp(&desktop::desktop_file()) == d_stamp {
+                            let monitors: Vec<String> =
+                                current_outputs.iter().map(|(monitor, _)| monitor.clone()).collect();
+                            let state = outputs_state_once(&mut outputs_state);
+                            if !SILENT.get() {
+                                // Only send look keys that actually differ on at least one output;
+                                // targeting `*` avoids forking a shared scene on rate changes.
+                                for (key, value) in
+                                    changed_batch_look_entries(&desired_look(&wallpaper), &monitors, state)
+                                {
+                                    if SILENT.get() {
+                                        break;
+                                    }
+                                    let _ = call(json!({
+                                        "cmd": "set",
+                                        "path": format!("outputs/*/look/{key}"),
+                                        "value": value
+                                    }));
                                 }
-                                // The monitor's look first: a wallpaper turned down to nothing
-                                // must not be heard for the moment between showing it and
-                                // being told how loud it is.
-                                let own = crate::props::own_names(&wallpaper);
-                                let mut values = properties_of(&wallpaper);
-                                values.retain(|name, _| !own.contains(name));
-                                for (key, value) in crate::props::look(&values) {
-                                    let _ = call(
-                                        json!({ "cmd": "set", "path": format!("outputs/{monitor}/look/{key}"), "value": value }),
-                                    );
-                                }
-                                let request = json!({ "cmd": "show", "wallpaper": wallpaper, "output": monitor, "properties": properties(&wallpaper) });
+                            }
+                            if !SILENT.get() {
+                                let props = properties(&wallpaper);
+                                let desired_fill = props
+                                    .get("alignment")
+                                    .and_then(crate::props::fill_of)
+                                    .map_or(Value::Null, Value::from);
+                                let request = show_request(&wallpaper, None, props);
+                                let names = monitors.join(", ");
                                 log::info(format!(
-                                    "asking the renderer to show {} on {monitor}",
+                                    "asking the renderer to show {} on {names}",
                                     describe(&wallpaper)
                                 ));
                                 set_busy(Some(&Busy::Showing {
-                                    output: monitor.clone(),
+                                    output: "*".to_owned(),
                                     wallpaper: wallpaper.clone(),
                                 }));
                                 let began = Instant::now();
@@ -1084,43 +1215,150 @@ pub fn run_daemon() {
                                     Ok(_) => {
                                         any_shown = true;
                                         log::info(format!(
-                                            "{monitor} shows {} (in {:.1} s)",
+                                            "{names} show {} (in {:.1} s)",
                                             describe(&wallpaper),
                                             began.elapsed().as_secs_f32()
                                         ));
-                                        frozen.remove(monitor);
-                                        if devices.iter().any(|device| device.name == *monitor) {
-                                            // A device's picture is the device's own: told below.
-                                            pictures_told.remove(monitor);
-                                        } else {
-                                            // A video's alignment, as the user set it (else the setting).
-                                            let fill = properties(&wallpaper)
-                                                .get("alignment")
-                                                .and_then(crate::props::fill_of)
-                                                .map_or(Value::Null, Value::from);
-                                            let _ = call(
-                                                json!({ "cmd": "set", "path": format!("outputs/{monitor}/fill"), "value": fill }),
-                                            );
+                                        for (monitor, _) in &current_outputs {
+                                            frozen.remove(monitor);
+                                            if devices.iter().any(|device| device.name == *monitor) {
+                                                // A device's picture is the device's own: told below.
+                                                pictures_told.remove(monitor);
+                                            } else if !SILENT.get()
+                                                && fill_differs(state, monitor, &desired_fill)
+                                            {
+                                                let _ = call(json!({
+                                                    "cmd": "set",
+                                                    "path": format!("outputs/{monitor}/fill"),
+                                                    "value": desired_fill
+                                                }));
+                                            }
                                         }
                                     }
-                                    Err(_) if SILENT.get() => loading = Some(key),
+                                    Err(_) if SILENT.get() => loading = Some((monitors, wallpaper)),
                                     Err(why) => {
                                         log::warn(format!(
-                                            "the renderer did not show {} on {monitor}: {why}",
+                                            "the renderer did not show {} on {names}: {why}",
                                             describe(&wallpaper)
                                         ));
-                                        broken.insert(key, why);
-                                        // The monitor keeps what it showed; with nothing there,
-                                        // the user's own picture is better than a still.
-                                        if current_wallpaper.is_none() {
+                                        for (monitor, _) in &current_outputs {
+                                            broken.insert((monitor.clone(), wallpaper.clone()), why.clone());
+                                        }
+                                        if current_outputs.iter().any(|(_, cur)| cur.is_none()) {
                                             restore_images();
                                         }
                                     }
                                 }
                             }
-                            None => {
-                                log::info(format!("{monitor} has nothing to show: it is cleared"));
-                                let _ = call(json!({ "cmd": "hide", "output": monitor }));
+                        }
+                    } else {
+                        for (monitor, current_wallpaper) in &current_outputs {
+                            // A renderer that hangs answers nothing more this round.
+                            if SILENT.get() {
+                                break;
+                            }
+                            // Set again while the renderer was loading: what this round read
+                            // is old, and the next round shows what was set last.
+                            if desktop::file_stamp(&desktop::desktop_file()) != d_stamp {
+                                break;
+                            }
+                            let want = wanted(&desktop, monitor);
+                            if want == *current_wallpaper {
+                                continue;
+                            }
+                            match want {
+                                Some(wallpaper) => {
+                                    let key = (monitor.clone(), wallpaper.clone());
+                                    if broken.contains_key(&key) {
+                                        continue;
+                                    }
+                                    let state = outputs_state_once(&mut outputs_state);
+                                    if SILENT.get() {
+                                        break;
+                                    }
+                                    // The monitor's look first: a wallpaper turned down to nothing
+                                    // must not be heard for the moment between showing it and
+                                    // being told how loud it is. Skip keys already at target so
+                                    // switching does not trigger needless no-op updates or scene forks.
+                                    let current_look = state
+                                        .and_then(|outputs| outputs.get(monitor))
+                                        .and_then(|output| output.get("look"));
+                                    for (key, value) in
+                                        changed_look_entries(&desired_look(&wallpaper), current_look)
+                                    {
+                                        if SILENT.get() {
+                                            break;
+                                        }
+                                        let _ = call(json!({
+                                            "cmd": "set",
+                                            "path": format!("outputs/{monitor}/look/{key}"),
+                                            "value": value
+                                        }));
+                                    }
+                                    if SILENT.get() {
+                                        break;
+                                    }
+                                    let props = properties(&wallpaper);
+                                    let desired_fill = props
+                                        .get("alignment")
+                                        .and_then(crate::props::fill_of)
+                                        .map_or(Value::Null, Value::from);
+                                    let request = show_request(&wallpaper, Some(monitor), props);
+                                    log::info(format!(
+                                        "asking the renderer to show {} on {monitor}",
+                                        describe(&wallpaper)
+                                    ));
+                                    set_busy(Some(&Busy::Showing {
+                                        output: monitor.clone(),
+                                        wallpaper: wallpaper.clone(),
+                                    }));
+                                    let began = Instant::now();
+                                    let answer = call(request);
+                                    set_busy(None);
+                                    match answer {
+                                        Ok(_) => {
+                                            any_shown = true;
+                                            log::info(format!(
+                                                "{monitor} shows {} (in {:.1} s)",
+                                                describe(&wallpaper),
+                                                began.elapsed().as_secs_f32()
+                                            ));
+                                            frozen.remove(monitor);
+                                            if devices.iter().any(|device| device.name == *monitor) {
+                                                // A device's picture is the device's own: told below.
+                                                pictures_told.remove(monitor);
+                                            } else if !SILENT.get()
+                                                && fill_differs(state, monitor, &desired_fill)
+                                            {
+                                                // A video's alignment, as the user set it (else the setting).
+                                                let _ = call(json!({
+                                                    "cmd": "set",
+                                                    "path": format!("outputs/{monitor}/fill"),
+                                                    "value": desired_fill
+                                                }));
+                                            }
+                                        }
+                                        Err(_) if SILENT.get() => {
+                                            loading = Some((vec![monitor.clone()], wallpaper));
+                                        }
+                                        Err(why) => {
+                                            log::warn(format!(
+                                                "the renderer did not show {} on {monitor}: {why}",
+                                                describe(&wallpaper)
+                                            ));
+                                            broken.insert(key, why);
+                                            // The monitor keeps what it showed; with nothing there,
+                                            // the user's own picture is better than a still.
+                                            if current_wallpaper.is_none() {
+                                                restore_images();
+                                            }
+                                        }
+                                    }
+                                }
+                                None => {
+                                    log::info(format!("{monitor} has nothing to show: it is cleared"));
+                                    let _ = call(json!({ "cmd": "hide", "output": monitor }));
+                                }
                             }
                         }
                     }
@@ -1206,16 +1444,22 @@ pub fn run_daemon() {
             set_busy(None);
             let why = "the renderer stopped answering and was killed: see `we-linux logs`".to_owned();
             match &loading {
-                Some((monitor, wallpaper)) => log::error(format!(
-                    "the renderer did not finish loading {} on {monitor} in {} s and was killed",
+                Some((monitors, wallpaper)) => log::error(format!(
+                    "the renderer did not finish loading {} on {} in {} s and was killed",
                     describe(wallpaper),
+                    monitors.join(", "),
                     patience(&json!({ "cmd": "show" })).as_secs()
                 )),
                 None => log::error("the renderer stopped answering and was killed"),
             }
             match loading {
-                Some(key) => {
-                    broken.insert(key, "the renderer hung loading it and was killed".to_owned());
+                Some((monitors, wallpaper)) => {
+                    for monitor in monitors {
+                        broken.insert(
+                            (monitor, wallpaper.clone()),
+                            "the renderer hung loading it and was killed".to_owned(),
+                        );
+                    }
                 }
                 None => hung = Some(why),
             }
@@ -1480,5 +1724,183 @@ mod tests {
         );
         assert_eq!(sent, vec![json!({ "cmd": "resume", "output": "DP-1" })]);
         assert_eq!(frozen.get("DP-1"), Some(&None));
+    }
+
+    #[test]
+    fn show_request_omits_output_for_batch_and_includes_it_per_output() {
+        let wp = Path::new("/tmp/wp-a");
+        let batch = show_request(wp, None, json!({ "speed": 1 }));
+        assert_eq!(batch["cmd"], json!("show"));
+        assert_eq!(batch["wallpaper"], json!("/tmp/wp-a"));
+        assert_eq!(batch["properties"], json!({ "speed": 1 }));
+        assert!(batch.get("output").is_none());
+
+        let single = show_request(wp, Some("DP-1"), json!({}));
+        assert_eq!(single["output"], json!("DP-1"));
+        assert_eq!(single["wallpaper"], json!("/tmp/wp-a"));
+    }
+
+    #[test]
+    fn batch_show_wallpaper_only_batches_uniform_multi_output_switches() {
+        let base = std::env::temp_dir().join(format!("we-linux-batch-test-{}", std::process::id()));
+        let wp_old = base.join("old");
+        let wp_new = base.join("new");
+        let wp_other = base.join("other");
+        for dir in [&wp_old, &wp_new, &wp_other] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let broken = HashMap::new();
+
+        let cloned_desktop = Desktop { wallpaper: Some(wp_new.clone()), ..Desktop::default() };
+        let two_old =
+            vec![("DP-1".to_owned(), Some(wp_old.clone())), ("DP-2".to_owned(), Some(wp_old.clone()))];
+        assert_eq!(batch_show_wallpaper(&two_old, &cloned_desktop, &broken), Some(wp_new.clone()));
+
+        // Fresh startup (both outputs empty) also batches into one show.
+        let two_empty = vec![("DP-1".to_owned(), None), ("DP-2".to_owned(), None)];
+        assert_eq!(batch_show_wallpaper(&two_empty, &cloned_desktop, &broken), Some(wp_new.clone()));
+
+        // Single output stays on per-output path.
+        let one = vec![("DP-1".to_owned(), Some(wp_old.clone()))];
+        assert_eq!(batch_show_wallpaper(&one, &cloned_desktop, &broken), None);
+
+        // If any output already displays the target (e.g. monitor hotplug), do not reload it.
+        let hotplug = vec![("DP-1".to_owned(), Some(wp_new.clone())), ("DP-2".to_owned(), None)];
+        assert_eq!(batch_show_wallpaper(&hotplug, &cloned_desktop, &broken), None);
+
+        // Per-output override prevents batching.
+        let mut hetero = cloned_desktop.clone();
+        hetero.outputs.insert("DP-2".to_owned(), wp_other.clone());
+        assert_eq!(batch_show_wallpaper(&two_old, &hetero, &broken), None);
+
+        // Monitor kept apart prevents batching.
+        let mut apart = cloned_desktop.clone();
+        apart.apart.push("DP-2".to_owned());
+        assert_eq!(batch_show_wallpaper(&two_old, &apart, &broken), None);
+
+        // Active device cloned to the same wallpaper batches; device with its own does not.
+        let with_device = vec![
+            ("DP-1".to_owned(), Some(wp_old.clone())),
+            ("DP-2".to_owned(), Some(wp_old.clone())),
+            ("lc3".to_owned(), Some(wp_old.clone())),
+        ];
+        assert_eq!(batch_show_wallpaper(&with_device, &cloned_desktop, &broken), Some(wp_new.clone()));
+        let mut device_own = cloned_desktop.clone();
+        device_own.outputs.insert("lc3".to_owned(), wp_other.clone());
+        assert_eq!(batch_show_wallpaper(&with_device, &device_own, &broken), None);
+
+        // Any broken (output, wallpaper) entry prevents batching.
+        let broken_one = HashMap::from([(("DP-2".to_owned(), wp_new.clone()), "failed".to_owned())]);
+        assert_eq!(batch_show_wallpaper(&two_old, &cloned_desktop, &broken_one), None);
+
+        // Clearing wallpapers does not batch into show.
+        let empty_desktop = Desktop::default();
+        assert_eq!(batch_show_wallpaper(&two_old, &empty_desktop, &broken), None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn changed_look_entries_skips_matching_defaults_and_resets_divergent_values() {
+        let plain_desired = crate::props::look(&serde_json::Map::new());
+        let plain_live = json!({
+            "flip": false,
+            "rate": 1.0,
+            "volume": 1.0,
+            "brightness": 1.0,
+            "contrast": 1.0,
+            "saturation": 1.0,
+            "hue": 0.0
+        });
+        // Plain-to-plain switch sends zero look IPCs (notably no redundant `look/rate = null`).
+        assert!(changed_look_entries(&plain_desired, Some(&plain_live)).is_empty());
+
+        // Integer JSON values (1 / 0) also match float defaults.
+        let int_live = json!({
+            "flip": false,
+            "rate": 1,
+            "volume": 1,
+            "brightness": 1,
+            "contrast": 1,
+            "saturation": 1,
+            "hue": 0
+        });
+        assert!(changed_look_entries(&plain_desired, Some(&int_live)).is_empty());
+
+        // Divergent live rate is reset back to null, leaving all matching keys untouched.
+        let fast_live = json!({
+            "flip": false,
+            "rate": 1.5,
+            "volume": 1.0,
+            "brightness": 1.0,
+            "contrast": 1.0,
+            "saturation": 1.0,
+            "hue": 0.0
+        });
+        assert_eq!(changed_look_entries(&plain_desired, Some(&fast_live)), vec![("rate", Value::Null)]);
+
+        // Custom desired properties only emit the non-matching keys (with f32 rounding tolerance).
+        let mut custom = serde_json::Map::new();
+        custom.insert("rate".to_owned(), json!(150));
+        custom.insert("alignmentfliph".to_owned(), json!(true));
+        custom.insert("wec_e".to_owned(), json!(true));
+        custom.insert("wec_hue".to_owned(), json!(67.3));
+        let custom_desired = crate::props::look(&custom);
+        let live_with_hue = json!({
+            "flip": false,
+            "rate": 1.0,
+            "volume": 1.0,
+            "brightness": 1.0,
+            "contrast": 1.0,
+            "saturation": 1.0,
+            "hue": 62.279998779296875f64
+        });
+        assert_eq!(
+            changed_look_entries(&custom_desired, Some(&live_with_hue)),
+            vec![("flip", json!(true)), ("rate", json!(1.5))]
+        );
+
+        // Missing live look (older renderer or failed query) keeps all 7 keys safely.
+        assert_eq!(changed_look_entries(&plain_desired, None).len(), 7);
+    }
+
+    #[test]
+    fn changed_batch_look_entries_and_fill_differs_check_live_outputs() {
+        let plain_desired = crate::props::look(&serde_json::Map::new());
+        let monitors = vec!["DP-1".to_owned(), "DP-2".to_owned()];
+        let plain_outputs = json!({
+            "DP-1": {
+                "fill": null,
+                "look": { "flip": false, "rate": 1.0, "volume": 1.0, "brightness": 1.0, "contrast": 1.0, "saturation": 1.0, "hue": 0.0 }
+            },
+            "DP-2": {
+                "fill": "contain",
+                "look": { "flip": false, "rate": 1.0, "volume": 1.0, "brightness": 1.0, "contrast": 1.0, "saturation": 1.0, "hue": 0.0 }
+            }
+        });
+        assert!(changed_batch_look_entries(&plain_desired, &monitors, Some(&plain_outputs)).is_empty());
+        assert!(!fill_differs(Some(&plain_outputs), "DP-1", &Value::Null));
+        assert!(fill_differs(Some(&plain_outputs), "DP-2", &Value::Null));
+        assert!(!fill_differs(Some(&plain_outputs), "DP-2", &json!("contain")));
+        assert!(fill_differs(None, "DP-1", &Value::Null));
+
+        // If even one monitor has a non-default look key, the batch emits only that key.
+        let skewed_outputs = json!({
+            "DP-1": {
+                "fill": null,
+                "look": { "flip": false, "rate": 1.0, "volume": 1.0, "brightness": 1.0, "contrast": 1.0, "saturation": 1.0, "hue": 0.0 }
+            },
+            "DP-2": {
+                "fill": null,
+                "look": { "flip": true, "rate": 1.5, "volume": 1.0, "brightness": 1.0, "contrast": 1.0, "saturation": 1.0, "hue": 0.0 }
+            }
+        });
+        assert_eq!(
+            changed_batch_look_entries(&plain_desired, &monitors, Some(&skewed_outputs)),
+            vec![("flip", Value::Null), ("rate", Value::Null)]
+        );
+
+        // Missing output state falls back to sending all 7 keys.
+        assert_eq!(changed_batch_look_entries(&plain_desired, &monitors, None).len(), 7);
     }
 }
