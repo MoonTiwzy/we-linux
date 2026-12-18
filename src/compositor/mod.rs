@@ -47,6 +47,35 @@ pub struct Over {
     pub asleep: bool,
 }
 
+/// What of [`Over`] the daemon's playback rules currently ask about.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub struct Need {
+    pub focus: bool,
+    pub covered: bool,
+    pub sleep: bool,
+    /// Only the monitor list is needed (e.g. `playback_audio = "pause"`).
+    pub monitors: bool,
+}
+
+impl Need {
+    pub const ALL: Self = Self { focus: true, covered: true, sleep: true, monitors: true };
+
+    pub fn any(self) -> bool {
+        self.focus || self.covered || self.sleep || self.monitors
+    }
+
+    pub fn bits(self) -> u8 {
+        u8::from(self.focus)
+            | (u8::from(self.covered) << 1)
+            | (u8::from(self.sleep) << 2)
+            | (u8::from(self.monitors) << 3)
+    }
+
+    pub fn from_bits(bits: u8) -> Self {
+        Self { focus: bits & 1 != 0, covered: bits & 2 != 0, sleep: bits & 4 != 0, monitors: bits & 8 != 0 }
+    }
+}
+
 /// What a compositor can say of [`Over`]: a setting about what it cannot say
 /// does nothing there.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -89,6 +118,18 @@ pub trait Compositor: Send + Sync {
 
     /// What is over each monitor's desktop, or None when it cannot say.
     fn over(&self) -> Option<Vec<(String, Over)>>;
+
+    /// What is over each monitor, asking only for what `need` requires.
+    fn over_needed(&self, need: Need) -> Option<Vec<(String, Over)>> {
+        if !need.any() {
+            return Some(Vec::new());
+        }
+        self.over()
+    }
+
+    /// Tell the compositor's event watcher which playback fields matter so it
+    /// can skip waking the daemon on irrelevant events.
+    fn set_need(&self, _need: Need) {}
 
     /// What of that it can say.
     fn tells(&self) -> Tells;

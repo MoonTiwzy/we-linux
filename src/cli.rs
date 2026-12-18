@@ -310,11 +310,14 @@ pub fn run() -> Option<i32> {
             say!(
                 "renderer: {}",
                 if seen.busy.is_some() {
-                    "busy"
+                    "busy".to_owned()
                 } else if seen.shown.is_some() {
-                    "running"
+                    match engine::renderer_kind() {
+                        Some(kind) => format!("running ({kind})"),
+                        None => "running".to_owned(),
+                    }
                 } else {
-                    "not running"
+                    "not running".to_owned()
                 }
             );
             if let Some(wallpaper) = desktop.wallpaper.as_ref().or(desktop.outputs.values().next()) {

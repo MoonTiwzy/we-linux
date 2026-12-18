@@ -8,7 +8,9 @@
 //! one is back, a few times a second. Every change goes to the device at once;
 //! "OK" keeps it in the settings, "Cancel" puts the saved picture back.
 
-use slint::{ComponentHandle, Model};
+use std::io::Read;
+
+use slint::{ComponentHandle, Image, Model, Rgba8Pixel, SharedPixelBuffer};
 use we_linux_ui::{DeviceEntry, DeviceView};
 
 use super::App;
@@ -16,6 +18,7 @@ use super::framing::{self, Look};
 use super::settings::{device_entry, device_of};
 use crate::desktop::{Device, Settings};
 use crate::engine;
+use crate::previews::trim_heap;
 
 /// What the editor asks of the renderer: a picture a device shows at once, and
 /// a snapshot of a device for the field.
@@ -29,10 +32,12 @@ pub(super) enum Live {
         k: f32,
         size: (u32, u32),
     },
+    /// Release the reused snapshot read buffer once the editor closes.
+    ClearBuffer,
 }
 
 /// A snapshot as it came back: the renderer's answer and the picture.
-type Shot = Option<(serde_json::Value, image::RgbaImage)>;
+type Shot = Option<(serde_json::Value, SharedPixelBuffer<Rgba8Pixel>)>;
 
 /// The thread that asks: the window never waits for the renderer. Of what
 /// piled up while it was busy, the newest picture of a device and one snapshot count.
@@ -41,16 +46,26 @@ pub(super) fn live() -> &'static std::sync::mpsc::Sender<Live> {
     LIVE.get_or_init(|| {
         let (tx, rx) = std::sync::mpsc::channel::<Live>();
         std::thread::spawn(move || {
+            // Reused across 30 Hz snapshots instead of allocating ~700 KB every frame.
+            let mut read_buf: Vec<u8> = Vec::new();
             while let Ok(first) = rx.recv() {
                 let mut pictures: Vec<(String, Vec<(&'static str, serde_json::Value)>)> = Vec::new();
                 let mut shot = None;
+                let mut clear_buf = false;
                 for job in std::iter::once(first).chain(rx.try_iter()) {
                     match job {
                         Live::Picture(name, picture) => {
                             pictures.retain(|(other, _)| *other != name);
                             pictures.push((name, picture));
                         }
-                        Live::Shot { name, asked, k, size } => shot = Some((name, asked, k, size)),
+                        Live::Shot { name, asked, k, size } => {
+                            shot = Some((name, asked, k, size));
+                            clear_buf = false;
+                        }
+                        Live::ClearBuffer => {
+                            shot = None;
+                            clear_buf = true;
+                        }
                     }
                 }
                 for (name, picture) in pictures {
@@ -60,8 +75,14 @@ pub(super) fn live() -> &'static std::sync::mpsc::Sender<Live> {
                         }));
                     }
                 }
+                if clear_buf {
+                    read_buf.clear();
+                    read_buf.shrink_to_fit();
+                    trim_heap();
+                    continue;
+                }
                 if let Some((name, asked, k, size)) = shot {
-                    let taken = snapshot(&name, framing::view_of(asked, k), size);
+                    let taken = snapshot(&name, framing::view_of(asked, k), size, &mut read_buf);
                     super::slot::on_ui(move |app| app.device_shot_arrived(&name, asked, k, taken));
                 }
             }
@@ -74,7 +95,7 @@ pub(super) fn live() -> &'static std::sync::mpsc::Sender<Live> {
 /// large, as raw pixels; a renderer without `snapshot-look` gives what it shows
 /// and answers nothing, one without `snapshot-size` and `snapshot-rgba` writes a
 /// PNG at the device's size.
-fn snapshot(name: &str, view: Look, size: (u32, u32)) -> Shot {
+fn snapshot(name: &str, view: Look, size: (u32, u32), buf: &mut Vec<u8>) -> Shot {
     let file = engine::runtime_dir().join("device-preview");
     let reply = engine::call(serde_json::json!({
         "cmd": "snapshot",
@@ -85,7 +106,9 @@ fn snapshot(name: &str, view: Look, size: (u32, u32)) -> Shot {
         "format": "rgba",
     }))
     .ok()?;
-    let picture = picture_of(std::fs::read(&file).ok()?, size)?;
+    buf.clear();
+    std::fs::File::open(&file).ok()?.read_to_end(buf).ok()?;
+    let picture = picture_of(buf, size)?;
     Some((reply, picture))
 }
 
@@ -104,11 +127,13 @@ fn keep_picture(devices: &mut [Device], name: &str, edited: &Device) -> bool {
 
 /// A snapshot as the renderer wrote it: `size` raw RGBA pixels, or a PNG from a
 /// renderer that does not write raw ones.
-fn picture_of(bytes: Vec<u8>, size: (u32, u32)) -> Option<image::RgbaImage> {
+fn picture_of(bytes: &[u8], size: (u32, u32)) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
     if bytes.len() == size.0 as usize * size.1 as usize * 4 {
-        return image::RgbaImage::from_raw(size.0, size.1, bytes);
+        return Some(SharedPixelBuffer::clone_from_slice(bytes, size.0, size.1));
     }
-    image::load_from_memory(&bytes).ok().map(|picture| picture.to_rgba8())
+    let picture = image::load_from_memory(bytes).ok()?.to_rgba8();
+    let (width, height) = picture.dimensions();
+    Some(SharedPixelBuffer::clone_from_slice(picture.as_raw(), width, height))
 }
 
 thread_local! {
@@ -160,6 +185,7 @@ impl App {
         ui.set_device_editor_shown(false);
         ui.set_device_editor_view(DeviceView { scale: 1.0, x: 0.0, y: 0.0, wide: k });
         ui.set_device_editor_open(true);
+        self.sync_animations();
         self.ask_device_shot();
         SHOTS.with(|timer| {
             timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(33), || {
@@ -202,12 +228,7 @@ impl App {
         let (shot, k) = framing::drawn(&reply, asked, k);
         self.device_editor.k = k;
         self.device_editor.shot = Some(shot);
-        let (width, height) = picture.dimensions();
-        ui.set_device_editor_shot(slint::Image::from_rgba8(slint::SharedPixelBuffer::clone_from_slice(
-            picture.as_raw(),
-            width,
-            height,
-        )));
+        ui.set_device_editor_shot(Image::from_rgba8(picture));
         ui.set_device_editor_shown(true);
         self.place_device_shot();
     }
@@ -324,7 +345,12 @@ impl App {
         SHOTS.with(slint::Timer::stop);
         if let Some(ui) = self.ui() {
             ui.set_device_editor_open(false);
+            ui.set_device_editor_shown(false);
+            ui.set_device_editor_shot(Image::default());
         }
+        let _ = live().send(Live::ClearBuffer);
+        trim_heap();
+        self.sync_animations();
     }
 }
 
@@ -339,16 +365,17 @@ mod tests {
     #[test]
     fn a_snapshot_is_raw_pixels_or_a_png() {
         let raw: Vec<u8> = (0..16).collect();
-        let picture = picture_of(raw.clone(), (2, 2)).unwrap();
-        assert_eq!((picture.dimensions(), picture.as_raw().clone()), ((2, 2), raw));
+        let picture = picture_of(&raw, (2, 2)).unwrap();
+        assert_eq!(((picture.width(), picture.height()), picture.as_bytes()), ((2, 2), raw.as_slice()));
         // A renderer without `snapshot-rgba` writes a PNG, at whatever size it drew.
         let mut png = Vec::new();
         image::RgbaImage::from_pixel(3, 1, image::Rgba([9, 8, 7, 255]))
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let picture = picture_of(png, (2, 2)).unwrap();
-        assert_eq!((picture.dimensions(), picture.get_pixel(2, 0).0), ((3, 1), [9, 8, 7, 255]));
-        assert!(picture_of(vec![1, 2, 3], (2, 2)).is_none());
+        let picture = picture_of(&png, (2, 2)).unwrap();
+        assert_eq!((picture.width(), picture.height()), (3, 1));
+        assert_eq!(&picture.as_bytes()[8..12], &[9, 8, 7, 255]);
+        assert!(picture_of(&[1, 2, 3], (2, 2)).is_none());
     }
 
     #[test]

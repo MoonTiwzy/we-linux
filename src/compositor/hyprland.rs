@@ -6,12 +6,14 @@ use std::io::{BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use serde_json::Value;
 
-use super::{Change, Compositor, Monitor, Over, Tells};
+use super::{Change, Compositor, Monitor, Need, Over, Tells};
 
 /// The layer-shell namespace of the renderer's surfaces.
 const NAMESPACE: &str = "wepaper";
@@ -19,9 +21,15 @@ const NAMESPACE: &str = "wepaper";
 pub struct Hyprland {
     /// `$XDG_RUNTIME_DIR/hypr/<its instance signature>`.
     dir: PathBuf,
+    /// Bitmask of [`Need`] shared with the event watcher thread.
+    need: Arc<AtomicU8>,
 }
 
 impl Hyprland {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, need: Arc::new(AtomicU8::new(Need::ALL.bits())) }
+    }
+
     /// The Hyprland of this session: the one the environment names, when it
     /// answers. One that crashed leaves its folder and its socket behind, and
     /// an environment that outlived it (systemd's, a terminal's) still names
@@ -32,9 +40,9 @@ impl Hyprland {
         let hypr = super::runtime()?.join("hypr");
         let named = hypr.join(std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE")?);
         if answers(&named) {
-            return Some(Self { dir: named });
+            return Some(Self::new(named));
         }
-        answering_on(&hypr, &super::display_name()).map(|dir| Self { dir })
+        answering_on(&hypr, &super::display_name()).map(Self::new)
     }
 
     /// One request and its answer. Hyprland handles the socket on its main
@@ -191,19 +199,27 @@ fn over_of(monitors: &Value, clients: &Value, active: &Value) -> Vec<(String, Ov
         .collect()
 }
 
-/// What an event of `.socket2.sock` means to the daemon. Hyprland says
-/// nothing when a monitor's power goes off: the daemon's round finds that.
-fn change_of(line: &str) -> Option<Change> {
+/// What an event of `.socket2.sock` means to the daemon given `need`. Hyprland
+/// says nothing when a monitor's power goes off: the daemon's round finds that.
+fn change_of_for(line: &str, need: Need) -> Option<Change> {
     let event = line.split_once(">>").map_or(line, |(event, _)| event);
     match event {
-        "fullscreen" | "workspace" | "workspacev2" | "focusedmon" | "focusedmonv2" | "activespecial"
-        | "activespecialv2" | "activewindowv2" | "openwindow" | "closewindow" | "movewindow"
-        | "movewindowv2" | "moveworkspace" | "moveworkspacev2" | "monitoradded" | "monitoraddedv2"
-        | "monitorremoved" | "monitorremovedv2" | "changefloatingmode" | "minimized" => Some(Change::Covers),
+        // Monitor hotplug always matters so new monitors get wallpapers.
+        "monitoradded" | "monitoraddedv2" | "monitorremoved" | "monitorremovedv2" => Some(Change::Covers),
+        // Focus-only events do not change fullscreen/maximised coverage.
+        "activewindowv2" | "focusedmon" | "focusedmonv2" => need.focus.then_some(Change::Covers),
+        "fullscreen" | "workspace" | "workspacev2" | "activespecial" | "activespecialv2" | "openwindow"
+        | "closewindow" | "movewindow" | "movewindowv2" | "moveworkspace" | "moveworkspacev2"
+        | "changefloatingmode" | "minimized" => (need.covered || need.focus).then_some(Change::Covers),
         // A reload forgets the layer rule set at run time.
         "configreloaded" => Some(Change::Layers),
         _ => None,
     }
+}
+
+#[cfg(test)]
+fn change_of(line: &str) -> Option<Change> {
+    change_of_for(line, Need::ALL)
 }
 
 /// `hyprctl hyprpaper listactive`: a monitor and its picture a line, as
@@ -261,9 +277,23 @@ impl Compositor for Hyprland {
     }
 
     fn over(&self) -> Option<Vec<(String, Over)>> {
-        let (monitors, clients) = (self.json("monitors")?, self.json("clients")?);
-        let active = self.json("activewindow").unwrap_or(Value::Null);
+        self.over_needed(Need::ALL)
+    }
+
+    fn over_needed(&self, need: Need) -> Option<Vec<(String, Over)>> {
+        if !need.any() {
+            return Some(Vec::new());
+        }
+        let monitors = self.json("monitors")?;
+        // `under()` gates `playback_focus` on `over.covered == 0`, so `clients`
+        // is required whenever either `covered` or `focus` rules are active.
+        let clients = if need.covered || need.focus { self.json("clients")? } else { Value::Null };
+        let active = if need.focus { self.json("activewindow").unwrap_or(Value::Null) } else { Value::Null };
         Some(over_of(&monitors, &clients, &active))
+    }
+
+    fn set_need(&self, need: Need) {
+        self.need.store(need.bits(), Ordering::Relaxed);
     }
 
     fn tells(&self) -> Tells {
@@ -288,12 +318,13 @@ impl Compositor for Hyprland {
     /// the daemon would stay blind to what covers its monitors and hold the
     /// lock the new Hyprland's own daemon needs.
     fn watch(&self, changes: Sender<Change>) {
-        let hyprland = Hyprland { dir: self.dir.clone() };
+        let hyprland = Hyprland { dir: self.dir.clone(), need: Arc::clone(&self.need) };
         std::thread::spawn(move || {
             loop {
                 if let Ok(stream) = UnixStream::connect(hyprland.dir.join(".socket2.sock")) {
                     for line in super::lines(BufReader::new(stream)) {
-                        match change_of(&line) {
+                        let need = Need::from_bits(hyprland.need.load(Ordering::Relaxed));
+                        match change_of_for(&line, need) {
                             // The rule is all it takes here: the surfaces stay as they are.
                             Some(Change::Layers) => hyprland.keep_on_top(),
                             Some(change) if changes.send(change).is_err() => return,
@@ -434,7 +465,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("we-linux-test-hyprland-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let hyprland = Hyprland { dir: dir.clone() };
+        let hyprland = Hyprland::new(dir.clone());
         // It exited and took its socket with it.
         assert!(hyprland.gone());
         let listening = std::os::unix::net::UnixListener::bind(dir.join(".socket.sock")).unwrap();
@@ -516,13 +547,13 @@ mod tests {
 
     #[test]
     fn the_hook_is_told_the_hyprland_the_daemon_found() {
-        let hyprland = Hyprland { dir: PathBuf::from("/run/user/1000/hypr/d_4") };
+        let hyprland = Hyprland::new(PathBuf::from("/run/user/1000/hypr/d_4"));
         assert_eq!(hyprland.environment(), vec![("HYPRLAND_INSTANCE_SIGNATURE", "d_4".into())]);
     }
 
     #[test]
     fn a_picture_of_a_monitor_hyprpaper_names_otherwise_may_be_there() {
-        let hyprland = Hyprland { dir: PathBuf::from("/run/user/1000/hypr/d_4") };
+        let hyprland = Hyprland::new(PathBuf::from("/run/user/1000/hypr/d_4"));
         let monitors = [super::super::monitor("DP-1")];
         assert!(hyprland.has_monitor("DP-1", &monitors));
         assert!(!hyprland.has_monitor("HDMI-A-1", &monitors));
@@ -555,5 +586,27 @@ mod tests {
             hyprpaper_pictures("WAYLAND-1: /home/u/pictures/green.png\n"),
             vec![("WAYLAND-1".into(), PathBuf::from("/home/u/pictures/green.png"))]
         );
+    }
+
+    #[test]
+    fn need_filters_focus_and_window_events_but_keeps_hotplug_and_reload() {
+        let covered_only = Need { focus: false, covered: true, sleep: false, monitors: false };
+        assert_eq!(change_of_for("activewindowv2>>55c4a571d0a0", covered_only), None);
+        assert_eq!(change_of_for("focusedmonv2>>DP-1,1", covered_only), None);
+        assert_eq!(change_of_for("fullscreen>>1", covered_only), Some(Change::Covers));
+        assert_eq!(change_of_for("workspacev2>>2,2", covered_only), Some(Change::Covers));
+        assert_eq!(change_of_for("monitoraddedv2>>1,DP-2,", covered_only), Some(Change::Covers));
+
+        let monitors_only = Need { monitors: true, ..Need::default() };
+        assert_eq!(change_of_for("fullscreen>>1", monitors_only), None);
+        assert_eq!(change_of_for("activewindowv2>>55c4a571d0a0", monitors_only), None);
+        assert_eq!(change_of_for("monitoradded>>DP-2", monitors_only), Some(Change::Covers));
+        assert_eq!(change_of_for("configreloaded>>", monitors_only), Some(Change::Layers));
+
+        // Partial over_of without activewindow or clients stays sound.
+        let over = over_of(&json("monitors.json"), &json("clients-fullscreen.json"), &Value::Null);
+        assert_eq!(over, vec![("WAYLAND-1".into(), Over { focused: false, covered: 2, asleep: false })]);
+        let sleep_only = over_of(&json("monitors-dpms-off.json"), &Value::Null, &Value::Null);
+        assert_eq!(sleep_only, vec![("WAYLAND-1".into(), Over { focused: false, covered: 0, asleep: true })]);
     }
 }

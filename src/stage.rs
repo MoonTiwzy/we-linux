@@ -294,8 +294,8 @@ pub fn words(refusal: &Refusal, base: Option<&str>) -> Words {
         Refusal::VideoMemory => (
             t("Not enough video memory", "Не хватает видеопамяти").into(),
             t(
-                "The wallpaper does not fit the graphics card next to what else is open. Close something heavy (a game, a browser with video) and set it again, or set the texture resolution to High performance in Settings.",
-                "Обои не помещаются в видеокарту рядом с тем, что уже открыто. Закрой что-то тяжёлое (игру, браузер с видео) и поставь снова, или выбери в настройках разрешение текстуры «Высокая производительность».",
+                "The wallpaper does not fit the graphics card next to what else is open. Close something heavy (a game, a browser with video) and set it again, or lower the render scale / texture resolution or switch Renderer to CPU in Settings.",
+                "Обои не помещаются в видеокарту рядом с тем, что уже открыто. Закрой что-то тяжёлое (игру, браузер с видео) и поставь снова, либо снизь масштаб рендера / разрешение текстуры или переключи рендерер на процессор в настройках.",
             )
             .into(),
             Some((t("Settings", "Настройки").into(), Remedy::Settings(SETTINGS_PERFORMANCE))),

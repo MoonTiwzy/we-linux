@@ -3,11 +3,13 @@
 //! the monitor chooser and its profiles, a file opened from the disk, and
 //! "Отмена", which puts back what was there when the window opened.
 
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use slint::{
-    ComponentHandle, Image, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
+    ComponentHandle, Image, ModelRc, Rgb8Pixel, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer,
+    TimerMode, VecModel,
 };
 use we_linux_ui::MonitorEntry;
 
@@ -15,45 +17,76 @@ use super::progress::Applying;
 use super::saved::Saved;
 use super::{App, slot};
 use crate::lang::t;
+use crate::previews::{rgba_to_rgb_buffer, trim_heap};
 use crate::{desktop, engine, tf};
+
+/// Metadata fingerprint of `desktop.json` (`mtime`, byte length, inode) so the
+/// 700ms poll skips reading and parsing JSON while the file is unchanged.
+type FileStamp = Option<(SystemTime, u64, u64)>;
+
+/// Delay before releasing the blurred backdrop after `MonitorPanel` closes
+/// (longer than its 200ms fade-out animation in `ui/monitors.slint`).
+const BACKDROP_CLEAR_DELAY: Duration = Duration::from_millis(250);
+
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len(), meta.ino()))
+}
 
 pub(super) struct Desk {
     /// What every monitor shows, and what it showed when the window opened ("Отмена").
     current: Option<PathBuf>,
     opened_with: desktop::Desktop,
+    /// Last observed stat fingerprint of `desktop.json`.
+    desktop_stamp: FileStamp,
     /// The monitor wallpapers are set on: None is all of them.
     monitor: Option<String>,
     /// "Choose monitor" comes down when the window opens.
     monitors_on_start: bool,
+    /// Whether `ui.backdrop` currently holds a blurred window image.
+    backdrop_set: bool,
+    /// Clears `ui.backdrop` shortly after `monitors_open` turns false.
+    backdrop_clear: Timer,
 }
 
-/// The window behind a panel over it, blurred as the original's backdrop is:
-/// drawn small, softened, and scaled back up.
-fn blurred(shot: &SharedPixelBuffer<Rgba8Pixel>) -> Image {
+/// The window behind a panel over it, blurred and downscaled to quarter size in
+/// RGB8 (~21x less RAM than full-window RGBA8).
+fn blurred_buffer(shot: &SharedPixelBuffer<Rgba8Pixel>) -> Option<SharedPixelBuffer<Rgb8Pixel>> {
     let (width, height) = (shot.width(), shot.height());
-    let Some(full) = image::RgbaImage::from_raw(width, height, shot.as_bytes().to_vec()) else {
-        return Image::default();
-    };
+    let full = image::RgbaImage::from_raw(width, height, shot.as_bytes().to_vec())?;
     let small = image::imageops::thumbnail(&full, (width / 8).max(1), (height / 8).max(1));
     let soft = image::imageops::blur(&small, 1.5);
-    // Scaled back up here, smoothly: the window's renderer would repeat each
-    // pixel of the small picture, and the blur would be a mosaic.
-    let soft = image::imageops::resize(&soft, width, height, image::imageops::FilterType::Triangle);
-    Image::from_rgba8(SharedPixelBuffer::<Rgba8Pixel>::clone_from_slice(
-        soft.as_raw(),
-        soft.width(),
-        soft.height(),
-    ))
+    // Scaled smoothly to quarter resolution (already blurred at 1/8 scale),
+    // then stretched by the Image item with `image-fit: fill`.
+    let soft = image::imageops::resize(
+        &soft,
+        (width / 4).max(1),
+        (height / 4).max(1),
+        image::imageops::FilterType::Triangle,
+    );
+    Some(rgba_to_rgb_buffer(&soft))
+}
+
+fn blurred(shot: &SharedPixelBuffer<Rgba8Pixel>) -> Image {
+    blurred_buffer(shot).map_or_else(Image::default, Image::from_rgb8)
+}
+
+fn should_clear_backdrop(backdrop_set: bool, monitors_open: bool) -> bool {
+    backdrop_set && !monitors_open
 }
 
 impl Desk {
     /// The desktop as it is when the window opens.
     pub(super) fn now() -> Self {
+        let desktop_stamp = file_stamp(&desktop::desktop_file());
         Self {
             current: desktop::current(),
             opened_with: desktop::Desktop::load(),
+            desktop_stamp,
             monitor: None,
             monitors_on_start: true,
+            backdrop_set: false,
+            backdrop_clear: Timer::default(),
         }
     }
 
@@ -136,6 +169,7 @@ impl App {
             }
             Err(e) => self.warn(tf!("That did not work: {e}", "Не получилось: {e}")),
         }
+        self.desk.desktop_stamp = file_stamp(&desktop::desktop_file());
         self.refresh_marks();
         self.show_monitors();
     }
@@ -144,11 +178,21 @@ impl App {
     /// a wallpaper changed from outside is marked.
     fn follow_desktop(&mut self) {
         self.progress_tick();
-        let current = desktop::current();
-        if current != self.desk.current {
-            self.desk.current = current;
-            self.refresh_marks();
-            self.show_monitors();
+        self.sync_animations();
+        if should_clear_backdrop(self.desk.backdrop_set, self.ui().is_some_and(|ui| ui.get_monitors_open()))
+            && !self.desk.backdrop_clear.running()
+        {
+            self.schedule_backdrop_clear();
+        }
+        let stamp = file_stamp(&desktop::desktop_file());
+        if stamp != self.desk.desktop_stamp {
+            self.desk.desktop_stamp = stamp;
+            let current = desktop::current();
+            if current != self.desk.current {
+                self.desk.current = current;
+                self.refresh_marks();
+                self.show_monitors();
+            }
         }
     }
 
@@ -318,6 +362,8 @@ impl App {
         let Some(ui) = self.ui() else { return };
         if ui.get_monitors_open() {
             ui.set_monitors_open(false);
+            self.schedule_backdrop_clear();
+            self.sync_animations();
             return;
         }
         self.blur_backdrop();
@@ -327,10 +373,31 @@ impl App {
     pub(super) fn blur_backdrop(&mut self) {
         let Some(ui) = self.ui() else { return };
         self.show_monitors();
+        self.desk.backdrop_clear.stop();
         if let Ok(shot) = ui.window().take_snapshot() {
             ui.set_backdrop(blurred(&shot));
+            self.desk.backdrop_set = true;
         }
         ui.set_monitors_open(true);
+        self.sync_animations();
+    }
+
+    fn schedule_backdrop_clear(&mut self) {
+        self.desk.backdrop_clear.start(TimerMode::SingleShot, BACKDROP_CLEAR_DELAY, || {
+            slot::try_with(App::clear_backdrop_if_closed);
+        });
+    }
+
+    fn clear_backdrop_if_closed(&mut self) {
+        let monitors_open = self.ui().is_some_and(|ui| ui.get_monitors_open());
+        if !should_clear_backdrop(self.desk.backdrop_set, monitors_open) {
+            return;
+        }
+        if let Some(ui) = self.ui() {
+            ui.set_backdrop(Image::default());
+        }
+        self.desk.backdrop_set = false;
+        trim_heap();
     }
 
     pub(super) fn pick_monitor(&mut self, index: i32) {
@@ -363,10 +430,62 @@ impl App {
     pub(super) fn profile_load(&mut self, row: i32) {
         if let Some(name) = desktop::profiles().get(row.max(0) as usize) {
             let result = desktop::load_profile(name);
+            self.desk.desktop_stamp = file_stamp(&desktop::desktop_file());
             self.desk.current = desktop::current();
             self.report(result, t("The profile is on the desktop", "Профиль на рабочем столе"));
             self.refresh_marks();
             self.show_monitors();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blurred_backdrop_downscales_to_quarter_rgb8() {
+        let shot = SharedPixelBuffer::<Rgba8Pixel>::new(1656, 931);
+        let out = blurred_buffer(&shot).unwrap();
+        assert_eq!((out.width(), out.height()), (414, 232));
+        assert_eq!(out.as_bytes().len(), 414 * 232 * 3);
+        // More than 20x smaller than the original 1656x931 RGBA8 snapshot.
+        assert!(shot.as_bytes().len() / out.as_bytes().len() >= 20);
+
+        // Minimum size clamps to 1x1 without panicking.
+        let tiny = SharedPixelBuffer::<Rgba8Pixel>::new(2, 1);
+        let tiny_out = blurred_buffer(&tiny).unwrap();
+        assert_eq!((tiny_out.width(), tiny_out.height()), (1, 1));
+    }
+
+    #[test]
+    fn backdrop_clears_only_when_set_and_monitors_panel_closed() {
+        assert!(!should_clear_backdrop(false, false));
+        assert!(!should_clear_backdrop(false, true));
+        assert!(!should_clear_backdrop(true, true));
+        assert!(should_clear_backdrop(true, false));
+    }
+
+    #[test]
+    fn file_stamp_detects_missing_created_and_replaced_files() {
+        let dir = std::env::temp_dir().join(format!("we-linux-desk-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("desktop.json");
+        let _ = std::fs::remove_file(&file);
+        assert!(file_stamp(&file).is_none());
+
+        std::fs::write(&file, b"{}").unwrap();
+        let s1 = file_stamp(&file);
+        assert!(s1.is_some());
+        assert_eq!(file_stamp(&file), s1);
+
+        // Atomic rename replacement (same as Desktop::save) changes inode/size.
+        let part = dir.join("desktop.part");
+        std::fs::write(&part, b"{\"wallpaper\":\"/a\"}").unwrap();
+        std::fs::rename(&part, &file).unwrap();
+        let s2 = file_stamp(&file);
+        assert_ne!(s1, s2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

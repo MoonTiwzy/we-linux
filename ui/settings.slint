@@ -20,6 +20,12 @@ export struct SettingsValues {
     fps: int,
     /// 0 full, 1 half.
     texture: int,
+    /// 0 GPU (OpenGL), 1 CPU (no VRAM).
+    renderer: int,
+    /// 0 100%, 1 75%, 2 50%.
+    render-scale: int,
+    /// Free GPU buffers while a wallpaper is paused.
+    pause-vram: bool,
     autostart: bool,
     /// 0 English, 1 Русский.
     language: int,
@@ -314,6 +320,16 @@ export component SettingsView inherits Rectangle {
                         }
                     }
                     Row {
+                        label: L.t("Free video memory on pause:", "Освобождать видеопамять на паузе:");
+                        enabled: root.values.renderer == 0;
+                        hint: L.t("Drops GPU buffers while a wallpaper is paused to save video memory; resuming takes a moment.", "Освобождает буферы GPU, пока обои на паузе, чтобы сэкономить видеопамять; возобновление займёт мгновение.") + (root.values.renderer == 0 ? "" : " " + L.t("Not needed in CPU mode (uses no video memory).", "Не нужно в режиме процессора (видеопамять не используется)."));
+                        Tick {
+                            enabled: root.values.renderer == 0;
+                            checked: root.values.pause-vram;
+                            toggled => { root.values.pause-vram = !root.values.pause-vram; }
+                        }
+                    }
+                    Row {
                         label: L.t("Application rules:", "Правила для приложений:");
                         enabled: false;
                         hint: root.not-here;
@@ -342,6 +358,7 @@ export component SettingsView inherits Rectangle {
                             clicked => {
                                 root.values.fps = i == 0 ? 15 : i == 1 ? 25 : i == 2 ? 30 : 60;
                                 root.values.texture = i == 0 ? 1 : 0;
+                                root.values.render-scale = i == 0 ? 2 : i == 1 ? 1 : 0;
                             }
                         }
                     }
@@ -361,6 +378,24 @@ export component SettingsView inherits Rectangle {
                             font-size: 12.6px;
                             horizontal-alignment: right;
                             vertical-alignment: center;
+                        }
+                    }
+                    Row {
+                        label: L.t("Renderer:", "Рендерер:");
+                        hint: L.t("GPU draws wallpapers on the graphics card. CPU draws on the processor and uses no video memory; switching restarts the renderer.", "Видеокарта рисует обои на GPU. Процессор рисует на CPU и не занимает видеопамять; переключение перезапускает рендерер.");
+                        Pick {
+                            options: [L.t("GPU (OpenGL)", "Видеокарта (OpenGL)"), L.t("CPU (no VRAM)", "Процессор (без видеопамяти)")];
+                            index: root.values.renderer;
+                            selected(i) => { root.values.renderer = i; }
+                        }
+                    }
+                    Row {
+                        label: L.t("Render scale:", "Масштаб рендера:");
+                        hint: L.t("Draws wallpapers at a lower resolution and scales them to the monitor: cuts video memory and processor load.", "Рисует обои в меньшем разрешении и масштабирует на монитор: снижает расход видеопамяти и нагрузку на процессор.");
+                        Pick {
+                            options: ["100%", "75%", "50%"];
+                            index: root.values.render-scale;
+                            selected(i) => { root.values.render-scale = i; }
                         }
                     }
                     Row {
@@ -560,8 +595,10 @@ export component SettingsView inherits Rectangle {
                     }
                     Row {
                         label: L.t("Video hardware acceleration:", "Аппаратное ускорение видео:");
-                        hint: L.t("Decodes videos on the graphics card: less processor load, a few hundred megabytes of video memory more. Off, they are decoded by the processor at the monitor's size.", "Декодирует видео на видеокарте: меньше нагрузка на процессор, на несколько сотен мегабайт больше видеопамяти. Без этого видео декодирует процессор в размере монитора.");
+                        enabled: root.values.renderer == 0;
+                        hint: L.t("Decodes videos on the graphics card: less processor load, a few hundred megabytes of video memory more. Off, they are decoded by the processor at the monitor's size.", "Декодирует видео на видеокарте: меньше нагрузка на процессор, на несколько сотен мегабайт больше видеопамяти. Без этого видео декодирует процессор в размере монитора.") + (root.values.renderer == 0 ? "" : " " + L.t("Disabled in CPU renderer mode.", "Отключено в режиме рендерера на процессоре."));
                         Tick {
+                            enabled: root.values.renderer == 0;
                             checked: root.values.video-gpu;
                             toggled => { root.values.video-gpu = !root.values.video-gpu; }
                         }

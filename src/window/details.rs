@@ -7,20 +7,14 @@ use std::time::Duration;
 use slint::{Image, ModelRc, SharedString, Timer, TimerMode, VecModel};
 
 use super::card::Card;
-use super::grid::image_of;
 use super::listing::votes;
 use super::tags::{TYPES, label_of, tag_label};
 use super::{App, slot};
 use crate::desktop;
 use crate::lang::t;
-use crate::previews::{Decoded, Job};
+use crate::previews::{Decoded, Job, trim_heap};
 use crate::steam::Command;
 use crate::units::megabytes;
-
-unsafe extern "C" {
-    /// glibc: give the freed heap back to the system.
-    fn malloc_trim(pad: usize) -> i32;
-}
 
 /// The selected item's animated preview: frames with their delays, the one
 /// showing, and the timer that turns them.
@@ -29,6 +23,7 @@ pub(super) struct Details {
     frames: Vec<(Image, u32)>,
     frame: usize,
     frame_timer: Timer,
+    generation: u64,
 }
 
 /// The tags that say what an item is rather than what it shows: the panel
@@ -79,7 +74,21 @@ impl Details {
     /// No picture plays.
     fn stop(&mut self) {
         self.frame_timer.stop();
-        self.frames.clear();
+        if !self.frames.is_empty() {
+            self.frames.clear();
+            trim_heap();
+        }
+    }
+
+    pub(super) fn pause_frames(&mut self) {
+        self.frame_timer.stop();
+    }
+
+    pub(super) fn resume_frames(&mut self) {
+        if self.frames.len() > 1 && !self.frame_timer.running() {
+            let delay = self.frames.get(self.frame).map_or(33, |(_, d)| (*d).max(33));
+            self.arm(delay);
+        }
     }
 
     /// The next frame, and how long it shows.
@@ -92,9 +101,13 @@ impl Details {
     }
 
     fn arm(&mut self, delay: u32) {
-        self.frame_timer.start(TimerMode::SingleShot, Duration::from_millis(u64::from(delay)), || {
-            slot::try_with(|app| app.next_frame());
-        });
+        self.frame_timer.start(
+            TimerMode::SingleShot,
+            Duration::from_millis(u64::from(delay.max(33))),
+            || {
+                slot::try_with(|app| app.next_frame());
+            },
+        );
     }
 }
 
@@ -107,6 +120,9 @@ impl App {
         let Some(card) = self.grid.selected_card() else {
             ui.set_has_selection(false);
             ui.set_sel_installed(false);
+            ui.set_sel_loaded(false);
+            ui.set_sel_image(Image::default());
+            self.details.generation = self.previews.next_large_generation();
             self.details.stop();
             return;
         };
@@ -174,24 +190,23 @@ impl App {
             return;
         }
         self.load_properties(&card, dir.as_deref());
+        let generation = self.previews.next_large_generation();
+        self.details.generation = generation;
         self.details.stop();
+        ui.set_sel_image(Image::default());
         ui.set_sel_loaded(false);
         let Some(source) = card.picture.source() else {
             return;
         };
-        self.previews.request(Job {
-            id: card.id,
-            source,
-            size: 400,
-            generation: 0,
-            large: true,
-            animate: true,
-        });
+        self.previews.request(Job { id: card.id, source, size: 300, generation, large: true, animate: true });
     }
 
     /// The selected wallpaper's picture; an animated one plays, as in the
     /// Windows client.
     pub(super) fn large_preview_arrived(&mut self, picture: Decoded, image: Image) {
+        if picture.generation != self.details.generation {
+            return;
+        }
         let (Some(ui), Some(card)) = (self.ui(), self.grid.selected_card()) else {
             return;
         };
@@ -200,21 +215,19 @@ impl App {
         }
         ui.set_sel_image(image.clone());
         ui.set_sel_loaded(true);
+        let paused = self.animations_paused();
         let details = &mut self.details;
         details.frames = std::iter::once((image, picture.delay))
-            .chain(
-                picture
-                    .frames
-                    .into_iter()
-                    .map(|(rgba, delay)| (image_of(&rgba, picture.width, picture.height), delay)),
-            )
+            .chain(picture.frames.into_iter().map(|(buf, delay)| (Image::from_rgb8(buf), delay)))
             .collect();
         details.frame = 0;
         // The frames of the preview shown before go back to the system.
-        unsafe { malloc_trim(0) };
+        trim_heap();
         if details.frames.len() > 1 {
             // The first frame is on the screen: for its own time.
-            details.arm(picture.delay);
+            if !paused {
+                details.arm(picture.delay);
+            }
         } else {
             details.frames.clear();
         }
@@ -222,6 +235,10 @@ impl App {
 
     /// Show the next frame of the selected item's preview and arm the timer for the one after.
     fn next_frame(&mut self) {
+        if self.animations_paused() {
+            self.details.pause_frames();
+            return;
+        }
         let Some((image, delay)) = self.details.turn() else {
             return;
         };

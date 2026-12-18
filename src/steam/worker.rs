@@ -340,6 +340,16 @@ impl<O: FnMut() -> Result<Box<dyn Workshop>, Error>> Worker<O> {
         }
     }
 
+    /// How long the thread sleeps between ticks: 100ms while watching active
+    /// downloads or pending author lookups, 500ms when idle.
+    pub(super) fn idle_timeout(&self) -> Duration {
+        if self.asked.is_empty() && self.watched.is_empty() {
+            Duration::from_millis(500)
+        } else {
+            Duration::from_millis(100)
+        }
+    }
+
     /// Downloads Steam started on its own (an update, a subscription made
     /// elsewhere) are followed as ours are.
     fn adopt(&mut self, list: &[(u64, ItemState)], now: Instant) {
@@ -368,7 +378,7 @@ pub fn spawn(reply: impl Fn(Reply) + Send + 'static) -> Sender<Command> {
                 worker.connect(Instant::now(), &mut say);
                 let command = match worker.next_pending() {
                     Some(c) => Some(c),
-                    None => match rx.recv_timeout(Duration::from_millis(100)) {
+                    None => match rx.recv_timeout(worker.idle_timeout()) {
                         Ok(c) => Some(c),
                         Err(RecvTimeoutError::Timeout) => None,
                         Err(RecvTimeoutError::Disconnected) => return,
@@ -734,5 +744,27 @@ mod tests {
         let mut bed = Bed::running(&[]);
         let mut say = |_: Reply| {};
         assert!(!bed.worker.handle(bed.now, Some(Command::Quit), &mut say));
+    }
+
+    #[test]
+    fn idle_timeout_slows_down_when_nothing_is_watched_or_asked() {
+        let mut bed = Bed::running(&[]);
+        assert_eq!(bed.worker.idle_timeout(), Duration::from_millis(500));
+
+        // Asking for a stranger's persona switches to 100ms polling until resolved.
+        bed.send(Command::Persona(42));
+        assert_eq!(bed.worker.idle_timeout(), Duration::from_millis(100));
+        bed.world().personas.insert(42, "Kai".into());
+        bed.wait(Duration::from_millis(200));
+        assert_eq!(bed.worker.idle_timeout(), Duration::from_millis(500));
+
+        // Watching a download also uses 100ms until it finishes.
+        bed.world().subscribe_gives.insert(77, DOWNLOADING);
+        bed.send(Command::Subscribe(77));
+        assert_eq!(bed.worker.idle_timeout(), Duration::from_millis(100));
+        bed.world().items.insert(77, INSTALLED);
+        bed.world().downloads.insert(77, (10, 10));
+        bed.wait(Duration::from_millis(600));
+        assert_eq!(bed.worker.idle_timeout(), Duration::from_millis(500));
     }
 }

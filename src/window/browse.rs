@@ -53,6 +53,12 @@ const LOCAL_SORTS: [(&str, &str); 6] = [
     ("Last Updated", "Последнее обновление"),
 ];
 
+struct ExploreEntry {
+    title: String,
+    first: usize,
+    cards: Vec<Card>,
+}
+
 pub(super) struct Browse {
     tab: i32,
     workshop_sort: usize,
@@ -69,9 +75,9 @@ pub(super) struct Browse {
     author: Option<u64>,
     /// Of the workshop query in flight; older answers are dropped.
     generation: u64,
-    /// "Рекомендации": its rows (title and cards) and the generation of the
-    /// query of the first (the others follow it).
-    explore: Vec<(String, Vec<Card>)>,
+    /// "Рекомендации": its rows (title, offset in `grid.cards`, and cards) and the
+    /// generation of the query of the first (the others follow it).
+    explore: Vec<ExploreEntry>,
     explore_base: u64,
     /// The search follows the typing, a moment after it.
     search_timer: Timer,
@@ -100,13 +106,11 @@ impl Default for Browse {
 
 /// The ids of the row of "Рекомендации" the tile `at` (counted through all
 /// the rows) is in.
-fn row_of(rows: &[(String, Vec<Card>)], at: usize) -> Vec<u64> {
-    let mut first = 0;
-    for (_, cards) in rows {
-        if (first..first + cards.len()).contains(&at) {
-            return cards.iter().map(|c| c.id).collect();
+fn row_of(rows: &[ExploreEntry], at: usize) -> Vec<u64> {
+    for entry in rows {
+        if (entry.first..entry.first + entry.cards.len()).contains(&at) {
+            return entry.cards.iter().map(|c| c.id).collect();
         }
-        first += cards.len();
     }
     Vec::new()
 }
@@ -168,6 +172,12 @@ impl App {
     pub(super) fn show_tab(&mut self) {
         // Another list: what was picked in this one is not.
         self.grid.forget_list();
+        let lazy = self.browse.tab != RECOMMENDED;
+        self.grid.set_lazy(lazy);
+        if lazy && !self.browse.explore.is_empty() {
+            self.browse.explore.clear();
+            self.set_cards(Vec::new());
+        }
         if let Some(ui) = self.ui() {
             let browse = &self.browse;
             ui.set_tab(browse.tab);
@@ -199,7 +209,9 @@ impl App {
         self.reload();
     }
 
-    pub(super) fn reload(&mut self) {
+    /// Re-run the active tab's view without re-scanning the disk (search,
+    /// filters, sorting, paging).
+    fn refresh_list(&mut self) {
         if self.browse.tab == RECOMMENDED {
             self.query_explore()
         } else if self.browse.online() {
@@ -209,10 +221,18 @@ impl App {
         }
     }
 
+    /// Explicit reload or tab entry: re-scans installed wallpapers on disk.
+    pub(super) fn reload(&mut self) {
+        if self.browse.tab == INSTALLED {
+            self.catalog.reread();
+        }
+        self.refresh_list();
+    }
+
     /// The list again, from its first page (the search, the sorting or the filters changed).
     pub(super) fn first_page_again(&mut self) {
         self.browse.page = 1;
-        self.reload();
+        self.refresh_list();
     }
 
     /// A tab clicked.
@@ -285,7 +305,7 @@ impl App {
         }
         self.browse.page = 1;
         self.save();
-        self.reload();
+        self.refresh_list();
     }
 
     /// The arrow beside the installed tab's sorting.
@@ -294,7 +314,7 @@ impl App {
             self.browse.sort_descending = ui.get_sort_descending();
         }
         self.save();
-        self.reload();
+        self.refresh_list();
     }
 
     /// A page number under the grid.
@@ -302,7 +322,7 @@ impl App {
         let per_page = if self.browse.online() { steam::PAGE_SIZE } else { self.browse.per_page as u32 };
         self.browse.page = listing::page_within(page, self.browse.total, per_page);
         self.grid.select(None);
-        self.reload();
+        self.refresh_list();
     }
 
     /// "Рекомендации", as the original's home of it: rows of wallpapers, each
@@ -320,9 +340,13 @@ impl App {
             rows.push((tf!("Most Popular: {label}", "Популярные: {label}"), Sort::Trend, 30, vec![genre]));
         }
         self.browse.explore_base = self.browse.generation + 1;
-        self.browse.explore = rows.iter().map(|(title, ..)| (title.clone(), Vec::new())).collect();
+        self.browse.explore = rows
+            .iter()
+            .map(|(title, ..)| ExploreEntry { title: title.clone(), first: 0, cards: Vec::new() })
+            .collect();
+        self.grid.set_lazy(false);
         self.set_cards(Vec::new());
-        self.show_explore();
+        self.update_explore_rows();
         if let Some(ui) = self.ui() {
             ui.set_loading(true);
             ui.set_error("".into());
@@ -350,37 +374,27 @@ impl App {
         }
     }
 
-    /// The rows of "Рекомендации" on the screen: their cards one after another
-    /// in the grid's list, each row knowing where its own begin.
-    fn show_explore(&mut self) {
-        let cards: Vec<Card> =
-            self.browse.explore.iter().flat_map(|(_, cards)| cards.iter().cloned()).collect();
-        let mut first = 0;
+    /// Publish the current Explore row metadata (`title`, `first`, `count`) to Slint
+    /// without clearing or re-decoding already-loaded cards.
+    fn update_explore_rows(&self) {
+        let Some(ui) = self.ui() else { return };
         let rows: Vec<ExploreRow> = self
             .browse
             .explore
             .iter()
-            .map(|(title, cards)| {
-                let row = ExploreRow {
-                    title: title.as_str().into(),
-                    first: first as i32,
-                    count: cards.len() as i32,
-                };
-                first += cards.len();
-                row
+            .map(|entry| ExploreRow {
+                title: entry.title.as_str().into(),
+                first: entry.first as i32,
+                count: entry.cards.len() as i32,
             })
             .collect();
-        self.set_cards(cards);
-        if let Some(ui) = self.ui() {
-            ui.set_explore_rows(ModelRc::new(VecModel::from(rows)));
-        }
+        ui.set_explore_rows(ModelRc::new(VecModel::from(rows)));
     }
 
     /// The installed tab: what is on the disk, filtered, searched, sorted and
     /// cut into pages.
     pub(super) fn show_installed(&mut self) {
         self.browse.generation += 1;
-        self.catalog.reread();
         let all = self.catalog.installed().len();
         let (unticked, only) = self.filters.installed_terms();
         let (words, special) = search_words(&self.browse.local_search);
@@ -406,6 +420,7 @@ impl App {
         self.browse.page = page;
         let on_page = cards[range].to_vec();
         self.grid.set_listed(cards);
+        self.grid.set_lazy(true);
         self.set_cards(on_page);
         if let Some(ui) = self.ui() {
             ui.set_loading(false);
@@ -424,6 +439,7 @@ impl App {
     }
 
     fn query_workshop(&mut self) {
+        self.grid.set_lazy(true);
         self.browse.generation += 1;
         let (_, _, sort, days) = WORKSHOP_SORTS[self.browse.workshop_sort];
         let recommended = self.browse.tab == RECOMMENDED;
@@ -465,8 +481,12 @@ impl App {
             if let Ok(page) = result {
                 let cards: Vec<Card> =
                     page.entries.into_iter().take(EXPLORE_ROW).map(|e| self.card_of(e)).collect();
-                self.browse.explore[row].1 = cards;
-                self.show_explore();
+                // Animate leading tiles of the top two visible rows; keep lower rows static.
+                let animate_limit = if row < 2 { 10 } else { 0 };
+                let first = self.append_cards(cards.clone(), animate_limit);
+                self.browse.explore[row].first = first;
+                self.browse.explore[row].cards = cards;
+                self.update_explore_rows();
             }
             if let Some(ui) = self.ui() {
                 ui.set_loading(false);
@@ -483,6 +503,7 @@ impl App {
             Err(e) => {
                 let e = if self.catalog.steam_ok() { e } else { super::replies::offline(&e) };
                 ui.set_error(e.into());
+                self.grid.set_lazy(true);
                 self.set_cards(Vec::new());
                 return;
             }
@@ -490,6 +511,7 @@ impl App {
         ui.set_error("".into());
         self.browse.total = page.total;
         let cards: Vec<Card> = page.entries.into_iter().map(|e| self.card_of(e)).collect();
+        self.grid.set_lazy(true);
         self.set_cards(cards);
         let pages = listing::workshop_pages(self.browse.total);
         ui.set_pages(ModelRc::new(VecModel::from(listing::page_buttons(self.browse.page.max(1), pages))));
@@ -529,15 +551,16 @@ mod tests {
 
     #[test]
     fn ctrl_a_on_recommendations_takes_the_row_of_the_selection() {
+        // Rows may arrive out of order and append into `grid.cards` at arbitrary offsets.
         let rows = vec![
-            ("a".to_owned(), cards(&[1, 2])),
-            ("b".to_owned(), cards(&[])),
-            ("c".to_owned(), cards(&[3, 4, 5])),
+            ExploreEntry { title: "a".to_owned(), first: 3, cards: cards(&[1, 2]) },
+            ExploreEntry { title: "b".to_owned(), first: 0, cards: cards(&[]) },
+            ExploreEntry { title: "c".to_owned(), first: 0, cards: cards(&[3, 4, 5]) },
         ];
-        assert_eq!(row_of(&rows, 0), [1, 2]);
-        assert_eq!(row_of(&rows, 1), [1, 2]);
+        assert_eq!(row_of(&rows, 0), [3, 4, 5]);
         assert_eq!(row_of(&rows, 2), [3, 4, 5]);
-        assert_eq!(row_of(&rows, 4), [3, 4, 5]);
+        assert_eq!(row_of(&rows, 3), [1, 2]);
+        assert_eq!(row_of(&rows, 4), [1, 2]);
         assert!(row_of(&rows, 5).is_empty());
     }
 }

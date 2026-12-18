@@ -383,14 +383,20 @@ fn part(percent: f32, range: (f32, f32)) -> serde_json::Value {
     serde_json::json!((f64::from(percent) * 100.0).round() / 10000.0)
 }
 
+/// The valid devices in `settings`: the ones the renderer is told.
+pub fn valid_devices(settings: &Settings) -> Vec<Device> {
+    let mut seen = std::collections::BTreeSet::new();
+    settings
+        .devices
+        .iter()
+        .filter(|device| device.problem().is_none() && seen.insert(device.name.clone()))
+        .cloned()
+        .collect()
+}
+
 /// The devices that are set up and can be: the ones the renderer is told.
 pub fn devices() -> Vec<Device> {
-    let mut seen = std::collections::BTreeSet::new();
-    Settings::load()
-        .devices
-        .into_iter()
-        .filter(|device| device.problem().is_none() && seen.insert(device.name.clone()))
-        .collect()
+    valid_devices(&Settings::load())
 }
 
 pub struct Monitor {
@@ -636,6 +642,14 @@ pub struct Settings {
     pub playback_sleep: String,
     /// Textures no larger than 2048 pixels a side.
     pub texture_half: bool,
+    /// Where wallpapers are drawn: "gpu" (OpenGL) or "cpu" (software, zero VRAM).
+    pub renderer: String,
+    /// Output render scale in percent (50, 75 or 100).
+    pub render_scale: i32,
+    /// Free GPU buffers while a wallpaper is paused.
+    pub pause_vram: bool,
+    /// Thread cap in CPU mode (0: automatic).
+    pub cpu_threads: u32,
     /// Give awww, swww or the desktop's own wallpaper program a still of the wallpaper.
     pub still: bool,
     /// A shell command run when the wallpaper changes, with WE_LINUX_WALLPAPER,
@@ -658,6 +672,10 @@ impl Default for Settings {
             playback_audio: "run".into(),
             playback_sleep: "run".into(),
             texture_half: false,
+            renderer: "gpu".into(),
+            render_scale: 100,
+            pause_vram: true,
+            cpu_threads: 0,
             still: true,
             hook: String::new(),
             devices: Vec::new(),
@@ -666,6 +684,16 @@ impl Default for Settings {
 }
 
 impl Settings {
+    /// Normalised renderer mode ("gpu" or "cpu").
+    pub fn renderer_mode(&self) -> &'static str {
+        if self.renderer == "cpu" { "cpu" } else { "gpu" }
+    }
+
+    /// Render scale as a fraction in `0.25..=1.0`, as the renderer takes it.
+    pub fn effective_render_scale(&self) -> f64 {
+        f64::from(self.render_scale.clamp(25, 100)) / 100.0
+    }
+
     pub fn load() -> Self {
         let Some(mut json) = std::fs::read(settings_file())
             .ok()
@@ -766,23 +794,39 @@ impl Playlist {
     }
 }
 
+/// A file's identity for change detection: `(mtime, len, inode)`. Comparing
+/// inode and length catches atomic rename replacements within the same coarse
+/// kernel timestamp tick.
+pub type FileStamp = (Option<std::time::SystemTime>, u64, u64);
+
+pub fn file_stamp(path: &Path) -> Option<FileStamp> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len(), meta.ino()))
+}
+
 /// The daemon's playlist half: while the playlist runs, set its wallpapers
-/// in turn. The window changes the file; it is looked at every few seconds.
-pub fn run_playlist() {
+/// in turn. Woken through `changes` when `playlist.json` changes on disk, so
+/// it does zero polling while idle or between slides.
+pub fn run_playlist_with(changes: std::sync::mpsc::Receiver<()>) {
+    use std::sync::mpsc::RecvTimeoutError;
     let mut seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(1, |d| d.as_nanos() as u64 | 1);
-    let modified = || std::fs::metadata(playlist_file()).and_then(|m| m.modified()).ok();
+    let stamp = || file_stamp(&playlist_file());
     // What was set last and where in the playlist it was. Kept here: the
     // window writes the file with the index it read when it opened.
     let mut current: Option<PathBuf> = None;
     let mut index = 0;
     loop {
+        while changes.try_recv().is_ok() {}
         let mut playlist = Playlist::load();
         playlist.items.retain(|p| p.exists());
         if !playlist.running || playlist.items.is_empty() {
             current = None;
-            std::thread::sleep(std::time::Duration::from_secs(3));
+            if changes.recv().is_err() {
+                return;
+            }
             continue;
         }
         let count = playlist.items.len();
@@ -805,25 +849,35 @@ pub fn run_playlist() {
         let _ = clear_outputs().and_then(|()| apply(&item));
         playlist.index = index;
         playlist.save();
-        let mut written = modified();
+        let mut written = stamp();
         let mut minutes = playlist.minutes;
         let since = std::time::Instant::now();
         current = Some(item.clone());
-        while since.elapsed() < std::time::Duration::from_secs(u64::from(minutes.max(1)) * 60) {
-            std::thread::sleep(std::time::Duration::from_secs(3));
-            let stamp = modified();
-            if stamp == written {
-                continue;
-            }
-            // The window changed the playlist. What is shown stays for its
-            // time (a wallpaper added or another removed does not start it
-            // again) unless it is not in the playlist any more.
-            written = stamp;
-            let changed = Playlist::load();
-            if !changed.running || !changed.items.contains(&item) {
+        loop {
+            let duration = std::time::Duration::from_secs(u64::from(minutes.max(1)) * 60);
+            let Some(left) = duration.checked_sub(since.elapsed()) else {
                 break;
+            };
+            match changes.recv_timeout(left) {
+                Ok(()) => {
+                    while changes.try_recv().is_ok() {}
+                    let now = stamp();
+                    if now == written {
+                        continue;
+                    }
+                    // The window changed the playlist. What is shown stays for its
+                    // time (a wallpaper added or another removed does not start it
+                    // again) unless it is not in the playlist any more.
+                    written = now;
+                    let changed = Playlist::load();
+                    if !changed.running || !changed.items.contains(&item) {
+                        break;
+                    }
+                    minutes = changed.minutes;
+                }
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => return,
             }
-            minutes = changed.minutes;
         }
     }
 }
@@ -954,6 +1008,10 @@ mod tests {
     fn settings_written_before_devices_still_load() {
         let old: Settings = serde_json::from_str(r#"{"fps": 30, "hook": "true"}"#).unwrap();
         assert!(old.devices.is_empty() && old.fps == 30);
+        assert_eq!(old.renderer_mode(), "gpu");
+        assert_eq!(old.render_scale, 100);
+        assert!(old.pause_vram);
+        assert_eq!(old.cpu_threads, 0);
         let with: Settings =
             serde_json::from_str(r#"{"devices": [{"name": "p", "command": "cat", "width": 64}]}"#).unwrap();
         assert_eq!(
@@ -961,5 +1019,57 @@ mod tests {
             [Device { name: "p".into(), command: "cat".into(), width: 64, ..Device::default() }],
             "what a device does not say is as a device comes"
         );
+    }
+
+    #[test]
+    fn renderer_and_scale_normalise_and_round_trip() {
+        let s = Settings {
+            renderer: "cpu".into(),
+            render_scale: 75,
+            pause_vram: false,
+            cpu_threads: 4,
+            ..Settings::default()
+        };
+        let parsed: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(parsed.renderer_mode(), "cpu");
+        assert_eq!(parsed.effective_render_scale(), 0.75);
+        assert!(!parsed.pause_vram);
+        assert_eq!(parsed.cpu_threads, 4);
+
+        let weird = Settings { renderer: "vulkan".into(), render_scale: 10, ..Settings::default() };
+        assert_eq!(weird.renderer_mode(), "gpu");
+        assert_eq!(weird.effective_render_scale(), 0.25);
+
+        let high = Settings { render_scale: 200, ..Settings::default() };
+        assert_eq!(high.effective_render_scale(), 1.0);
+    }
+
+    #[test]
+    fn valid_devices_filters_broken_and_duplicate_names() {
+        let settings = Settings {
+            devices: vec![
+                panel(),
+                Device { name: String::new(), ..panel() },
+                Device { command: "other".into(), ..panel() },
+            ],
+            ..Settings::default()
+        };
+        assert_eq!(valid_devices(&settings), vec![panel()]);
+    }
+
+    #[test]
+    fn file_stamp_detects_same_tick_atomic_replace() {
+        let dir = std::env::temp_dir().join(format!("we-linux-test-stamp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.json");
+        assert!(file_stamp(&file).is_none());
+        write_json(&file, &Settings::default()).unwrap();
+        let first = file_stamp(&file).unwrap();
+        // Immediate atomic rename with identical content gets a new inode.
+        write_json(&file, &Settings::default()).unwrap();
+        let second = file_stamp(&file).unwrap();
+        assert_ne!(first, second);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

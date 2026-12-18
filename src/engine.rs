@@ -11,7 +11,8 @@
 //! the renderer's layer over the static wallpaper's, and steps through the
 //! playlist.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
@@ -22,10 +23,25 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
-use crate::compositor::{self, Change, Over};
+use crate::compositor::{self, Change, Need, Over};
 use crate::desktop::{self, Desktop, Settings};
 use crate::log;
 use crate::stage::{Busy, Seen};
+
+#[repr(C)]
+struct PollFd {
+    fd: i32,
+    events: i16,
+    revents: i16,
+}
+
+#[repr(C)]
+struct InotifyEvent {
+    wd: i32,
+    mask: u32,
+    cookie: u32,
+    len: u32,
+}
 
 unsafe extern "C" {
     fn prctl(option: i32, ...) -> i32;
@@ -35,6 +51,13 @@ unsafe extern "C" {
     fn getuid() -> u32;
     fn getppid() -> i32;
     fn getsockopt(fd: i32, level: i32, name: i32, value: *mut std::ffi::c_void, length: *mut u32) -> i32;
+    fn pipe2(fds: *mut i32, flags: i32) -> i32;
+    fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+    fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+    fn close(fd: i32) -> i32;
+    fn poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+    fn inotify_init1(flags: i32) -> i32;
+    fn inotify_add_watch(fd: i32, pathname: *const std::ffi::c_char, mask: u32) -> i32;
 }
 const PR_SET_PDEATHSIG: i32 = 1;
 const SIGINT: i32 = 2;
@@ -46,6 +69,22 @@ const SIG_DFL: Option<extern "C" fn(i32)> = None;
 const SOL_SOCKET: i32 = 1;
 /// Linux's number on x86 and ARM, which is where the renderer runs.
 const SO_PEERCRED: i32 = 17;
+const POLLIN: i16 = 1;
+const POLLERR: i16 = 0x0008;
+const POLLHUP: i16 = 0x0010;
+const POLLNVAL: i16 = 0x0020;
+const O_NONBLOCK: i32 = 0o4000;
+const O_CLOEXEC: i32 = 0o200_0000;
+const IN_CLOEXEC: i32 = 0o200_0000;
+const IN_CLOSE_WRITE: u32 = 0x0000_0008;
+const IN_MOVED_FROM: u32 = 0x0000_0040;
+const IN_MOVED_TO: u32 = 0x0000_0080;
+const IN_CREATE: u32 = 0x0000_0100;
+const IN_DELETE: u32 = 0x0000_0200;
+const IN_DELETE_SELF: u32 = 0x0000_0400;
+const IN_MOVE_SELF: u32 = 0x0000_0800;
+const IN_Q_OVERFLOW: u32 = 0x0000_4000;
+const IN_IGNORED: u32 = 0x0000_8000;
 
 /// The daemon was asked to go (SIGTERM, SIGINT).
 static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -53,13 +92,28 @@ static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(
 /// The daemon's compositor went, and the daemon leaves: see [`leave_when_gone`].
 static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Write end of the self-pipe that wakes [`watch_stop`] without polling.
+static STOP_WAKE_FD: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
 /// What the daemon exits with when it leaves because its compositor went (it
 /// is EX_TEMPFAIL): not 0, so that a systemd service with Restart=on-failure
 /// is started again, for the compositor that comes next.
 const GONE_STATUS: i32 = 75;
 
+fn notify_stop() {
+    let fd = STOP_WAKE_FD.load(std::sync::atomic::Ordering::Relaxed);
+    if fd >= 0 {
+        let byte = 1u8;
+        // SAFETY: `write` on a non-blocking pipe fd is async-signal-safe.
+        unsafe {
+            let _ = write(fd, (&raw const byte).cast(), 1);
+        }
+    }
+}
+
 extern "C" fn on_stop(_: i32) {
     STOP.store(true, std::sync::atomic::Ordering::Relaxed);
+    notify_stop();
 }
 
 /// The renderer's binary.
@@ -378,6 +432,40 @@ pub fn running() -> bool {
     call(json!({ "cmd": "version" })).is_ok()
 }
 
+/// Active renderer mode ("gpu" or "cpu") reported by the running renderer.
+pub fn renderer_kind() -> Option<String> {
+    call(json!({ "cmd": "version" })).ok()?["renderer"].as_str().map(str::to_owned)
+}
+
+/// Features advertised by the running renderer's `version` reply, or `None` if it did not answer yet.
+fn query_renderer_features() -> Option<HashSet<String>> {
+    let version = call(json!({ "cmd": "version" })).ok()?;
+    Some(
+        version["features"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
+/// Extract output names and currently shown wallpaper paths from a single `outputs` node.
+fn parse_outputs(outputs: &Value) -> Vec<(String, Option<PathBuf>)> {
+    outputs
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, output)| (name.clone(), output["wallpaper"]["path"].as_str().map(PathBuf::from)))
+        .collect()
+}
+
+/// Fetch all outputs and what each currently shows in a single IPC call.
+fn fetch_outputs() -> Option<Vec<(String, Option<PathBuf>)>> {
+    let outputs = call(json!({ "cmd": "get", "path": "outputs" })).ok()?;
+    Some(parse_outputs(&outputs))
+}
+
 /// What the renderer shows: monitor and wallpaper folder.
 pub fn shown() -> Vec<(String, PathBuf)> {
     let Ok(outputs) = call(json!({ "cmd": "get", "path": "outputs" })) else {
@@ -553,7 +641,7 @@ fn project(dir: &Path) -> serde_json::Value {
 /// A still of a wallpaper, for the static wallpaper under the renderer and for
 /// the hook: a frame the renderer draws of a scene, the first frame of a
 /// video, else the wallpaper's own preview. Cached.
-pub fn still(wallpaper: &Path) -> Option<PathBuf> {
+fn still(wallpaper: &Path, cpu: bool) -> Option<PathBuf> {
     let json = project(wallpaper);
     let kind = json["type"].as_str().unwrap_or("scene").to_lowercase();
     let dir = cache_dir().join("stills");
@@ -575,6 +663,9 @@ pub fn still(wallpaper: &Path) -> Option<PathBuf> {
         let part = dir.join(format!("{name}.{}.part.png", std::process::id()));
         let mut command = Command::new("timeout");
         command.arg("30").arg(engine).arg("render").arg(wallpaper).arg("--assets").arg(assets);
+        if cpu {
+            command.args(["--renderer", "cpu"]);
+        }
         command.args(["--size", &format!("{w}x{h}"), "--time", "2", "--frames", "4", "--output"]).arg(&part);
         let done = command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         if done.is_ok_and(|s| s.success()) && std::fs::rename(&part, &out).is_ok() {
@@ -646,19 +737,32 @@ fn show_image_on(image: &Path, monitor: Option<&str>) -> bool {
     shown
 }
 
+/// Why the daemon's main loop woke up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wake {
+    /// `desktop.json` or `settings.json` changed on disk.
+    Files,
+    /// Compositor event (window coverage, monitor hotplug, or layer rule).
+    Compositor,
+    /// Internal reconcile request (e.g. restack or devices registered).
+    Reconcile,
+    /// Daemon shutdown (SIGTERM/SIGINT or compositor went).
+    Stop,
+}
+
 /// Have the daemon's renderer make its surfaces anew, which puts them over
 /// every other program's layer.
 fn restack() {
     RESTACK.store(true, std::sync::atomic::Ordering::Relaxed);
     if let Some(wake) = WAKE.get() {
-        let _ = wake.send(());
+        let _ = wake.send(Wake::Reconcile);
     }
 }
 
 /// The renderer is to make its surfaces anew: see [`restack`].
 static RESTACK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// What wakes the daemon's loop.
-static WAKE: std::sync::OnceLock<Sender<()>> = std::sync::OnceLock::new();
+static WAKE: std::sync::OnceLock<Sender<Wake>> = std::sync::OnceLock::new();
 
 /// Where the pictures the static setter showed before our still are kept.
 fn before_file() -> PathBuf {
@@ -890,7 +994,14 @@ fn run_hook(
 pub fn announce(wallpaper: PathBuf) {
     std::thread::spawn(move || {
         let settings = Settings::load();
-        let still = if wallpaper.is_dir() { still(&wallpaper) } else { Some(wallpaper.clone()) };
+        let needs_still = settings.still || !settings.hook.trim().is_empty();
+        let still = if !needs_still {
+            None
+        } else if wallpaper.is_dir() {
+            still(&wallpaper, settings.renderer_mode() == "cpu")
+        } else {
+            Some(wallpaper.clone())
+        };
         if settings.still
             && wallpaper.is_dir()
             && let Some(still) = &still
@@ -1197,16 +1308,91 @@ fn properties_of(wallpaper: &Path) -> serde_json::Map<String, Value> {
     }
 }
 
-/// The settings the renderer is told: a change of them is sent, nothing
-/// restarts. `muted`: "Воспроизведение" asks for silence now.
-fn told(settings: &Settings, muted: bool) -> [(&'static str, Value); 5] {
+/// Core settings passed at spawn and always supported by the renderer.
+fn core_told(settings: &Settings, muted: bool) -> [(&'static str, Value); 5] {
+    let cpu = settings.renderer_mode() == "cpu";
     [
         ("fps", json!(settings.fps.clamp(10, 240))),
         ("mute", json!(!settings.audio || muted)),
         ("volume", json!(settings.volume.clamp(0, 100))),
-        ("video_hardware", json!(settings.video_gpu)),
+        ("video_hardware", json!(!cpu && settings.video_gpu)),
         ("texture_max_side", json!(if settings.texture_half { 2048 } else { 0 })),
     ]
+}
+
+/// Live settings the renderer is told over IPC, gated by its advertised `features`.
+fn told(settings: &Settings, muted: bool, features: &HashSet<String>) -> Vec<(&'static str, Value)> {
+    let mut out: Vec<(&'static str, Value)> = core_told(settings, muted).into_iter().collect();
+    if features.contains("render-scale") {
+        out.push(("render_scale", json!(settings.effective_render_scale())));
+    }
+    if features.contains("pause-vram") {
+        out.push(("pause_vram", json!(settings.pause_vram)));
+    }
+    if features.contains("cpu-renderer") {
+        out.push(("cpu_threads", json!(settings.cpu_threads.min(16))));
+    }
+    out
+}
+
+/// Send only settings whose value differs from `sent` and that are not marked
+/// `unsupported`. Unknown keys ("there is no setting") are remembered once so
+/// an older renderer never triggers repeated retries.
+fn send_changed_settings<F>(
+    wanted: &[(&'static str, Value)],
+    sent: &mut HashMap<&'static str, Value>,
+    unsupported: &mut HashSet<&'static str>,
+    mut send: F,
+) -> (Vec<(&'static str, Value)>, bool)
+where
+    F: FnMut(&'static str, &Value) -> Result<(), String>,
+{
+    let mut applied = Vec::new();
+    let mut failed = false;
+    for (key, value) in wanted {
+        if unsupported.contains(key) || sent.get(key) == Some(value) {
+            continue;
+        }
+        match send(key, value) {
+            Ok(()) => {
+                sent.insert(*key, value.clone());
+                applied.push((*key, value.clone()));
+            }
+            Err(why) if why.contains("there is no setting") => {
+                log::info(format!("the renderer does not support setting \"{key}\": skipped"));
+                unsupported.insert(*key);
+            }
+            Err(_) => {
+                failed = true;
+            }
+        }
+    }
+    (applied, failed)
+}
+
+/// Which compositor playback fields the active settings care about.
+fn playback_need(settings: &Settings) -> Need {
+    Need {
+        focus: settings.playback_focus != "run",
+        covered: settings.playback_maximized != "run" || settings.playback_fullscreen != "run",
+        sleep: settings.playback_sleep != "run",
+        monitors: settings.playback_audio != "run" && settings.playback_audio != "mute",
+    }
+}
+
+/// Whether the running renderer must be restarted because the renderer mode changed.
+fn needs_renderer_restart(running_mode: Option<&'static str>, settings: &Settings) -> bool {
+    running_mode.is_some_and(|mode| mode != settings.renderer_mode())
+}
+
+/// Whether changing settings from `prev` to `next` could recover a failed
+/// renderer or wallpaper (switching GPU/CPU or lowering VRAM/decode load).
+fn settings_recovery(prev: &Settings, next: &Settings) -> bool {
+    prev.renderer_mode() != next.renderer_mode()
+        || prev.render_scale != next.render_scale
+        || prev.texture_half != next.texture_half
+        || prev.video_gpu != next.video_gpu
+        || prev.cpu_threads != next.cpu_threads
 }
 
 fn spawn(settings: &Settings) -> Result<Child, String> {
@@ -1232,9 +1418,15 @@ fn spawn(settings: &Settings) -> Result<Child, String> {
         .arg(state)
         .arg("--assets")
         .arg(assets);
+    if settings.renderer_mode() == "cpu" {
+        command.args(["--renderer", "cpu"]);
+        if settings.cpu_threads > 0 {
+            command.arg("--set").arg(format!("cpu_threads={}", settings.cpu_threads.min(16)));
+        }
+    }
     // Its own config file is not ours to read: the settings are told.
     command.arg("--config").arg(dir.join("engine-config.json"));
-    for (key, value) in told(settings, false) {
+    for (key, value) in core_told(settings, false) {
         command.arg("--set").arg(format!("{key}={value}"));
     }
     command.arg("--set").arg(format!("layer={}", compositor::current().layer()));
@@ -1311,17 +1503,48 @@ const GRACE: Duration = Duration::from_secs(2);
 
 /// The daemon's loop sees that it was told to go (or that its compositor
 /// went) between two requests to the renderer, and a request may take long.
-/// This thread wakes it at once, kills the renderer when the loop is not done
-/// after [`GRACE`] (the request it waits on fails then), and leaves for it
-/// after another.
-fn watch_stop(wake: Sender<()>) {
+/// This thread blocks on a self-pipe (0 wakeups while running), wakes the loop
+/// at once on signal/gone, kills the renderer if the loop is not done after
+/// [`GRACE`], and leaves after another.
+fn watch_stop(wake: Sender<Wake>, read_fd: Option<i32>) {
     std::thread::spawn(move || {
+        let mut fd = read_fd;
         while !STOP.load(std::sync::atomic::Ordering::Relaxed)
             && !GONE.load(std::sync::atomic::Ordering::Relaxed)
         {
-            std::thread::sleep(Duration::from_millis(100));
+            if let Some(raw) = fd {
+                let mut pfd = PollFd { fd: raw, events: POLLIN, revents: 0 };
+                let ready = unsafe { poll(&raw mut pfd, 1, -1) };
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                        unsafe {
+                            close(raw);
+                        }
+                        fd = None;
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    continue;
+                }
+                if pfd.revents & (POLLERR | POLLHUP | POLLNVAL) != 0 {
+                    unsafe {
+                        close(raw);
+                    }
+                    fd = None;
+                    std::thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+                let mut drain = [0u8; 64];
+                while unsafe { read(raw, drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
+            } else {
+                std::thread::sleep(Duration::from_millis(100));
+            }
         }
-        let _ = wake.send(());
+        if let Some(raw) = fd {
+            unsafe {
+                close(raw);
+            }
+        }
+        let _ = wake.send(Wake::Stop);
         std::thread::sleep(GRACE);
         let pid = RENDERER.load(std::sync::atomic::Ordering::Relaxed);
         if pid > 0 {
@@ -1365,7 +1588,7 @@ fn exit_daemon() -> ! {
 /// compositor's daemon, which waits 5 s for the lock. A compositor that
 /// answered as this one went is none that came after it, unless it answers
 /// on the session's display, which was `ours` while this one was there.
-fn leave_when_gone(wake: Sender<()>, ours: Option<compositor::Socket>) {
+fn leave_when_gone(wake: Sender<Wake>, ours: Option<compositor::Socket>) {
     std::thread::spawn(move || {
         let mut before = compositor::Answering::now(ours.as_ref());
         let mut said = false;
@@ -1378,7 +1601,8 @@ fn leave_when_gone(wake: Sender<()>, ours: Option<compositor::Socket>) {
                     "the compositor went: the renderer stops, and the daemon leaves for the next compositor's"
                 });
                 GONE.store(true, std::sync::atomic::Ordering::Relaxed);
-                let _ = wake.send(());
+                notify_stop();
+                let _ = wake.send(Wake::Stop);
                 return;
             }
             if !said {
@@ -1398,16 +1622,22 @@ fn device_shows() -> bool {
 
 /// Waits for a renderer just started to answer and to have found the
 /// monitors: the wallpaper then goes up in this round of the daemon and not
-/// seconds later, in the next. Gives up when the renderer exits, or takes
-/// longer than a renderer ever does.
-fn await_renderer(child: &mut Child) {
+/// seconds later, in the next. Returns `Some(status)` if the child exited
+/// before becoming ready, or `None` once ready or after the wait expires.
+fn await_renderer(child: &mut Child, has_devices: bool) -> Option<std::process::ExitStatus> {
     let since = Instant::now();
-    while since.elapsed() < Duration::from_secs(2) {
-        if !outputs().is_empty() || !matches!(child.try_wait(), Ok(None)) {
-            return;
+    while since.elapsed() < Duration::from_secs(4) {
+        match child.try_wait() {
+            Ok(Some(status)) => return Some(status),
+            Err(_) => return None,
+            Ok(None) => {}
+        }
+        if !outputs().is_empty() || (has_devices && running()) {
+            return None;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    child.try_wait().ok().flatten()
 }
 
 /// A renderer that goes sooner than this after its start did not get to work.
@@ -1435,39 +1665,137 @@ pub fn errors() -> Vec<(PathBuf, String)> {
 /// anew when another layer may now be over them, and the daemon leaves when
 /// the compositor went. `display` is the session's display as the compositor
 /// answers on it now.
-fn watch_compositor(wake: Sender<()>, display: Option<compositor::Socket>) {
+fn watch_compositor(wake: Sender<Wake>, display: Option<compositor::Socket>) {
     let (changes, heard) = channel();
     compositor::current().watch(changes);
     std::thread::spawn(move || {
         for change in heard {
-            match change {
-                Change::Layers => RESTACK.store(true, std::sync::atomic::Ordering::Relaxed),
-                Change::Gone => leave_when_gone(wake.clone(), display.clone()),
-                Change::Covers => {}
-            }
-            if wake.send(()).is_err() {
+            let kind = match change {
+                Change::Layers => {
+                    RESTACK.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Wake::Reconcile
+                }
+                Change::Gone => {
+                    leave_when_gone(wake.clone(), display.clone());
+                    Wake::Stop
+                }
+                Change::Covers => Wake::Compositor,
+            };
+            if wake.send(kind).is_err() {
                 return;
             }
         }
     });
 }
 
-/// desktop.json and settings.json: the window and the command line write them.
-fn watch_files(wake: Sender<()>) {
+/// Parse a raw `inotify` read buffer into `(config_changed, playlist_changed, rewatch)`.
+fn classify_inotify_events(buf: &[u8]) -> (bool, bool, bool) {
+    let header_size = std::mem::size_of::<InotifyEvent>();
+    let mut offset = 0usize;
+    let mut config = false;
+    let mut playlist = false;
+    let mut rewatch = false;
+    while offset + header_size <= buf.len() {
+        // SAFETY: `buf[offset..offset + header_size]` holds a kernel `inotify_event`.
+        let ev: InotifyEvent =
+            unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset).cast::<InotifyEvent>()) };
+        let name_end = (offset + header_size).saturating_add(ev.len as usize).min(buf.len());
+        let name_bytes = &buf[offset + header_size..name_end];
+        let nul = name_bytes.iter().position(|b| *b == 0).unwrap_or(name_bytes.len());
+        let name = &name_bytes[..nul];
+        if ev.mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED) != 0 {
+            rewatch = true;
+            config = true;
+            playlist = true;
+        } else if ev.mask & IN_Q_OVERFLOW != 0 {
+            config = true;
+            playlist = true;
+        } else if name == b"desktop.json" || name == b"settings.json" {
+            config = true;
+        } else if name == b"playlist.json" {
+            playlist = true;
+        }
+        offset = name_end;
+        if offset == 0 {
+            break;
+        }
+    }
+    (config, playlist, rewatch)
+}
+
+/// Add an inotify watch on `dir`; returns the watch descriptor or `-1`.
+fn add_dir_watch(fd: i32, dir: &Path) -> i32 {
+    let _ = std::fs::create_dir_all(dir);
+    let Ok(cpath) = CString::new(dir.as_os_str().as_encoded_bytes()) else {
+        return -1;
+    };
+    let mask =
+        IN_CLOSE_WRITE | IN_MOVED_FROM | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF;
+    unsafe { inotify_add_watch(fd, cpath.as_ptr(), mask) }
+}
+
+/// Watch `desktop.json`, `settings.json`, and `playlist.json` via Linux
+/// `inotify` (0 wakeups when idle, instant wakeup on atomic rename or edit).
+/// Falls back to a 1 s stamp poll if `inotify` cannot be opened or fails.
+fn watch_files(wake: Sender<Wake>, playlist_wake: Sender<()>) {
     std::thread::spawn(move || {
-        let stamp = || {
-            [desktop::desktop_file(), desktop::settings_file()]
-                .map(|f| std::fs::metadata(f).and_then(|m| m.modified()).ok())
-        };
-        let mut seen = stamp();
+        let dir = desktop::config_dir().join("we-linux");
+        let fd = unsafe { inotify_init1(IN_CLOEXEC) };
+        if fd >= 0 && add_dir_watch(fd, &dir) >= 0 {
+            let mut buf = [0u8; 4096];
+            let mut receiver_gone = false;
+            loop {
+                let n = unsafe { read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                let (config, playlist, rewatch) = classify_inotify_events(&buf[..n as usize]);
+                if config && wake.send(Wake::Files).is_err() {
+                    receiver_gone = true;
+                    break;
+                }
+                if playlist {
+                    let _ = playlist_wake.send(());
+                }
+                if rewatch && add_dir_watch(fd, &dir) < 0 {
+                    break;
+                }
+            }
+            unsafe {
+                close(fd);
+            }
+            if receiver_gone {
+                return;
+            }
+            // Fall through to the 1 s stamp poll after an inotify error or failed rewatch.
+            if wake.send(Wake::Files).is_err() {
+                return;
+            }
+            let _ = playlist_wake.send(());
+        } else if fd >= 0 {
+            unsafe {
+                close(fd);
+            }
+        }
+        let stamp = |path: PathBuf| desktop::file_stamp(&path);
+        let mut seen = [stamp(desktop::desktop_file()), stamp(desktop::settings_file())];
+        let mut seen_playlist = stamp(dir.join("playlist.json"));
         loop {
-            std::thread::sleep(Duration::from_millis(300));
-            let now = stamp();
+            std::thread::sleep(Duration::from_secs(1));
+            let now = [stamp(desktop::desktop_file()), stamp(desktop::settings_file())];
             if now != seen {
                 seen = now;
-                if wake.send(()).is_err() {
+                if wake.send(Wake::Files).is_err() {
                     return;
                 }
+            }
+            let now_playlist = stamp(dir.join("playlist.json"));
+            if now_playlist != seen_playlist {
+                seen_playlist = now_playlist;
+                let _ = playlist_wake.send(());
             }
         }
     });
@@ -1518,22 +1846,25 @@ pub fn run_daemon() {
         log::info("no compositor answers: the daemon leaves for the next compositor's");
         std::process::exit(GONE_STATUS);
     }
-    let (wake, woken) = channel();
-    // Until something changes; a renderer that died is looked at again in a
-    // few seconds.
-    let rest = || {
-        let _ = woken.recv_timeout(Duration::from_secs(3));
-        std::thread::sleep(Duration::from_millis(120));
-        while woken.try_recv().is_ok() {}
+    let (wake, woken) = channel::<Wake>();
+    let (playlist_tx, playlist_rx) = channel::<()>();
+    let mut pipe_fds = [-1i32; 2];
+    let stop_read_fd = if unsafe { pipe2(pipe_fds.as_mut_ptr(), O_CLOEXEC | O_NONBLOCK) } == 0 {
+        STOP_WAKE_FD.store(pipe_fds[1], std::sync::atomic::Ordering::Relaxed);
+        Some(pipe_fds[0])
+    } else {
+        None
     };
     let _ = WAKE.set(wake.clone());
     watch_compositor(wake.clone(), display);
-    watch_stop(wake.clone());
-    watch_files(wake);
-    std::thread::spawn(desktop::run_playlist);
+    watch_stop(wake.clone(), stop_read_fd);
+    watch_files(wake.clone(), playlist_tx);
+    std::thread::spawn(move || desktop::run_playlist_with(playlist_rx));
     compositor::current().keep_on_top();
 
     let mut renderer: Option<(Child, Instant)> = None;
+    let mut renderer_mode: Option<&'static str> = None;
+    let mut renderer_features: Option<HashSet<String>> = None;
     let mut announced: Option<PathBuf> = None;
     // What could not be shown (monitor and wallpaper) and why: not tried
     // again until the user sets something.
@@ -1543,7 +1874,12 @@ pub fn run_daemon() {
     // That a renderer hung and was killed, until the user sets something.
     let mut hung: Option<String> = None;
     let mut short_lives = 0;
-    let mut desktop_stamp = None;
+    let mut desktop = Desktop::load();
+    let mut settings = Settings::load();
+    let mut desktop_stamp: Option<Option<desktop::FileStamp>> = None;
+    let mut settings_stamp: Option<Option<desktop::FileStamp>> = None;
+    let mut last_need: Option<Need> = None;
+    let mut last_covered: Vec<(String, Over)> = Vec::new();
     // What the errors file holds (None: not known, it is written anew). The
     // file is written when this changes only: its time says how new it is.
     let mut reported: Option<String> = None;
@@ -1561,9 +1897,11 @@ pub fn run_daemon() {
     set_busy(None);
     // Videos the renderer re-encodes, as last said: the log tells when it changes.
     let mut optimising = 0;
-    // The settings the running renderer has, and whether it refused them
-    // (said once, not every round).
-    let mut settings_told: Option<String> = None;
+    let mut check_optimising = false;
+    // Per-key settings the running renderer has, keys it does not know, and
+    // whether a refusal was logged once.
+    let mut settings_sent: HashMap<&'static str, Value> = HashMap::new();
+    let mut settings_unsupported: HashSet<&'static str> = HashSet::new();
     let mut settings_refused = false;
     // Monitors whose wallpaper is frozen under a fullscreen window.
     let mut frozen: HashMap<String, bool> = HashMap::new();
@@ -1573,6 +1911,10 @@ pub fn run_daemon() {
     let mut devices_known: Vec<String> = Vec::new();
     let mut devices_refused = false;
     let mut pictures_told: HashMap<String, String> = HashMap::new();
+    // Initial round reconciles everything.
+    let mut wake_files = true;
+    let mut wake_compositor = true;
+    let mut wake_reconcile = true;
     unsafe {
         signal(SIGTERM, Some(on_stop));
         signal(SIGINT, Some(on_stop));
@@ -1594,9 +1936,34 @@ pub fn run_daemon() {
             put_down_renderer();
             exit_daemon();
         }
-        let desktop = Desktop::load();
-        let settings = Settings::load();
-        let devices = desktop::devices();
+        // Only read and parse desktop.json / settings.json when their stamp changed.
+        let d_stamp = desktop::file_stamp(&desktop::desktop_file());
+        if desktop_stamp != Some(d_stamp) {
+            desktop = Desktop::load();
+            desktop_stamp = Some(d_stamp);
+            log::info(format!("the desktop: {}", describe_desktop(&desktop)));
+            broken.clear();
+            short_lives = 0;
+            down = None;
+            hung = None;
+            reported = None;
+            wake_reconcile = true;
+        }
+        let s_stamp = desktop::file_stamp(&desktop::settings_file());
+        if settings_stamp != Some(s_stamp) {
+            let next = Settings::load();
+            if settings_stamp.is_some() && settings_recovery(&settings, &next) {
+                broken.clear();
+                short_lives = 0;
+                down = None;
+                hung = None;
+                reported = None;
+            }
+            settings = next;
+            settings_stamp = Some(s_stamp);
+            wake_reconcile = true;
+        }
+        let devices = desktop::valid_devices(&settings);
         let live = desktop.wallpaper.as_ref().is_some_and(|p| p.is_dir())
             || desktop.outputs.values().any(|p| p.is_dir());
         if desktop.wallpaper != announced {
@@ -1605,34 +1972,35 @@ pub fn run_daemon() {
                 announce(wallpaper.clone());
             }
         }
-        // The user set something: what failed before gets another try.
-        let stamp = std::fs::metadata(desktop::desktop_file()).and_then(|m| m.modified()).ok();
-        if stamp != desktop_stamp {
-            desktop_stamp = stamp;
-            log::info(format!("the desktop: {}", describe_desktop(&desktop)));
-            broken.clear();
-            short_lives = 0;
-            down = None;
-            hung = None;
-            reported = None;
-        }
         // Nothing live any more: what was there before comes back. Once for
         // each change of the desktop or of what is kept: pictures nothing
         // took stay kept for the next time, not handed over every round.
-        let kept = std::fs::metadata(before_file()).and_then(|m| m.modified()).ok();
+        let kept = desktop::file_stamp(&before_file());
         if desktop.wallpaper.is_none()
             && desktop.outputs.is_empty()
             && kept.is_some()
-            && restored != Some((desktop_stamp, kept))
+            && restored != Some((d_stamp, kept))
         {
-            restored = Some((desktop_stamp, kept));
+            restored = Some((d_stamp, kept));
             restore_images();
         }
-        let covered: Vec<(String, Over)> = compositor::current().over().unwrap_or_default();
+        // Tell the compositor watcher which events matter and query `over` only
+        // when playback rules ask for it (skipping IPC completely when all are "run").
+        let need = playback_need(&settings);
+        let need_changed = last_need != Some(need);
+        if need_changed {
+            compositor::current().set_need(need);
+            last_need = Some(need);
+        }
+        if !need.any() {
+            last_covered.clear();
+        } else if wake_compositor || need_changed || need.sleep {
+            last_covered = compositor::current().over_needed(need).unwrap_or_default();
+        }
         let sound = settings.playback_audio != "run"
             && others_play_sound(RENDERER.load(std::sync::atomic::Ordering::Relaxed));
         let playbacks: Vec<(String, Playback)> =
-            covered.iter().map(|(name, over)| (name.clone(), under(&settings, *over, sound))).collect();
+            last_covered.iter().map(|(name, over)| (name.clone(), under(&settings, *over, sound))).collect();
         // Every monitor is to stop: the renderer goes, and its memory with it.
         // A device is under no window: while one is on, the renderer stays for
         // it, and the covered monitors are frozen instead.
@@ -1643,6 +2011,36 @@ pub fn run_daemon() {
         let pause_all = playbacks.iter().any(|(_, playback)| *playback == Playback::PauseAll);
         let muted = playbacks.iter().any(|(_, playback)| *playback == Playback::Mute)
             || (sound && Playback::from_name(&settings.playback_audio) == Playback::Mute);
+
+        // Switching GPU <-> CPU requires restarting the renderer process cleanly
+        // so graphics driver libraries and VRAM are never retained across modes.
+        if needs_renderer_restart(renderer_mode, &settings)
+            && let Some((mut child, _)) = renderer.take()
+        {
+            log::info(format!(
+                "renderer mode changed ({} -> {}): restarting renderer",
+                renderer_mode.unwrap_or("?"),
+                settings.renderer_mode()
+            ));
+            stop(&mut child);
+            RENDERER.store(0, std::sync::atomic::Ordering::Relaxed);
+            put_down_renderer();
+            let _ = std::fs::remove_file(socket());
+            retire_engine_log();
+            renderer_mode = None;
+            renderer_features = None;
+            optimising = 0;
+            check_optimising = false;
+            settings_sent.clear();
+            settings_unsupported.clear();
+            settings_refused = false;
+            short_lives = 0;
+            down = None;
+            hung = None;
+            broken.clear();
+            reported = None;
+            wake_reconcile = true;
+        }
 
         // A renderer that went on its own is started again (the compositor
         // may have come back), but not one that goes every time.
@@ -1665,7 +2063,14 @@ pub fn run_daemon() {
                 restore_images();
             }
             renderer = None;
+            renderer_mode = None;
+            renderer_features = None;
+            optimising = 0;
+            check_optimising = false;
+            settings_sent.clear();
+            settings_unsupported.clear();
             RENDERER.store(0, std::sync::atomic::Ordering::Relaxed);
+            wake_reconcile = true;
         }
         if !live || hidden {
             if let Some((mut child, _)) = renderer.take() {
@@ -1677,34 +2082,69 @@ pub fn run_daemon() {
                 stop(&mut child);
                 RENDERER.store(0, std::sync::atomic::Ordering::Relaxed);
                 retire_engine_log();
+                renderer_mode = None;
+                renderer_features = None;
+                optimising = 0;
+                check_optimising = false;
+                settings_sent.clear();
+                settings_unsupported.clear();
             }
         } else if renderer.is_none() && short_lives < SHORT_LIVES {
             set_busy(Some(&Busy::Starting));
             let spawned = spawn(&settings);
             match spawned {
                 Ok(mut child) => {
+                    let mode = settings.renderer_mode();
                     RENDERER.store(child.id() as i32, std::sync::atomic::Ordering::Relaxed);
-                    log::info(format!("the renderer started (pid {})", child.id()));
-                    await_renderer(&mut child);
+                    log::info(format!("the renderer started (pid {}, mode {mode})", child.id()));
+                    let exited = await_renderer(&mut child, !devices.is_empty());
                     set_busy(None);
-                    // Its size is not known yet when it has just found a monitor.
-                    let monitors: Vec<String> = outputs().into_iter().map(|(name, _, _)| name).collect();
-                    if monitors.is_empty() {
-                        log::warn("the renderer has not found the monitors yet");
+                    if let Some(status) = exited {
+                        log::warn(format!(
+                            "the renderer exited ({status}) while starting; its last words: {}",
+                            last_words(3)
+                        ));
+                        RENDERER.store(0, std::sync::atomic::Ordering::Relaxed);
+                        short_lives += 1;
+                        if short_lives >= SHORT_LIVES {
+                            log::error(format!(
+                                "the renderer exited {short_lives} times in a row soon after starting: it is not started again until something is set"
+                            ));
+                            down =
+                                Some(format!("the renderer keeps exiting ({status}): see `we-linux logs`"));
+                            restore_images();
+                        }
                     } else {
-                        log::info(format!("the renderer draws on {}", monitors.join(", ")));
+                        renderer_features = query_renderer_features();
+                        renderer_mode = Some(mode);
+                        optimising = 0;
+                        check_optimising = false;
+                        // Its size is not known yet when it has just found a monitor.
+                        let monitors: Vec<String> = outputs().into_iter().map(|(name, _, _)| name).collect();
+                        if monitors.is_empty() {
+                            log::warn("the renderer has not found the monitors yet");
+                        } else {
+                            log::info(format!("the renderer draws on {}", monitors.join(", ")));
+                        }
+                        renderer = Some((child, Instant::now()));
+                        down = None;
+                        // A new renderer plays on every monitor, with these core
+                        // settings already passed on its command line, its surfaces
+                        // new and on top.
+                        frozen.clear();
+                        RESTACK.store(false, std::sync::atomic::Ordering::Relaxed);
+                        settings_sent = core_told(&settings, false).into_iter().collect();
+                        if mode == "cpu" && settings.cpu_threads > 0 {
+                            settings_sent.insert("cpu_threads", json!(settings.cpu_threads.min(16)));
+                        }
+                        settings_unsupported.clear();
+                        settings_refused = false;
+                        // It knows no devices yet.
+                        devices_told = None;
+                        devices_known.clear();
+                        pictures_told.clear();
+                        wake_reconcile = true;
                     }
-                    renderer = Some((child, Instant::now()));
-                    down = None;
-                    // A new renderer plays on every monitor, with these settings,
-                    // its surfaces new and on top.
-                    frozen.clear();
-                    RESTACK.store(false, std::sync::atomic::Ordering::Relaxed);
-                    settings_told = Some(format!("{:?}", told(&settings, false)));
-                    // It knows no devices yet.
-                    devices_told = None;
-                    devices_known.clear();
-                    pictures_told.clear();
                 }
                 Err(e) => {
                     set_busy(None);
@@ -1719,34 +2159,47 @@ pub fn run_daemon() {
         SILENT.set(false);
         // A monitor that was being given its wallpaper when the renderer hung.
         let mut loading: Option<(String, PathBuf)> = None;
-        if renderer.is_some() && running() {
+        let mut reconcile_missed = false;
+        if renderer.is_some() {
             // Another program's layer went over the renderer's.
             if RESTACK.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 log::info("another program's layer may be over the renderer's: it makes its surfaces anew");
                 let layer = compositor::current().layer();
                 let _ = call(json!({ "cmd": "set", "path": "config/layer", "value": layer }));
             }
-            // Settings that changed are told; nothing restarts.
-            let now = format!("{:?}", told(&settings, muted));
-            if settings_told.as_ref() != Some(&now) {
-                let all = told(&settings, muted).into_iter().all(|(key, value)| {
-                    call(json!({ "cmd": "set", "path": format!("config/{key}"), "value": value })).is_ok()
-                });
-                if all {
-                    let said: Vec<String> =
-                        told(&settings, muted).iter().map(|(key, value)| format!("{key}={value}")).collect();
-                    log::info(format!("the renderer is told the settings: {}", said.join(", ")));
-                    settings_told = Some(now);
-                    settings_refused = false;
-                } else if !settings_refused {
-                    log::warn("the renderer did not take the settings: they are told again on every round");
-                    settings_refused = true;
+            // Retry feature discovery until the renderer answers `version`.
+            if renderer_features.is_none() && !SILENT.get() {
+                renderer_features = query_renderer_features();
+                if renderer_features.is_none() {
+                    reconcile_missed = true;
                 }
+            }
+            // Only settings that actually changed (and are supported) are sent.
+            let empty_features = HashSet::new();
+            let wanted_settings =
+                told(&settings, muted, renderer_features.as_ref().unwrap_or(&empty_features));
+            let (applied, failed) = send_changed_settings(
+                &wanted_settings,
+                &mut settings_sent,
+                &mut settings_unsupported,
+                |key, value| {
+                    call(json!({ "cmd": "set", "path": format!("config/{key}"), "value": value })).map(|_| ())
+                },
+            );
+            if !applied.is_empty() {
+                let said: Vec<String> = applied.iter().map(|(key, value)| format!("{key}={value}")).collect();
+                log::info(format!("the renderer is told the settings: {}", said.join(", ")));
+            }
+            if !failed {
+                settings_refused = false;
+            } else if !settings_refused {
+                log::warn("the renderer did not take the settings: they are told again on every round");
+                settings_refused = true;
             }
             // The devices: the renderer makes each an output of its own, which
             // is then given its wallpaper like a monitor.
             let now = format!("{devices:?}");
-            if devices_told.as_ref() != Some(&now) {
+            if !SILENT.get() && devices_told.as_ref() != Some(&now) {
                 let mut all = true;
                 for name in devices_known.iter().filter(|name| !devices.iter().any(|d| &d.name == *name)) {
                     all &= call(json!({ "cmd": "set", "path": format!("devices/{name}"), "value": null }))
@@ -1784,10 +2237,8 @@ pub fn run_daemon() {
                     devices_refused = false;
                     pictures_told.clear();
                     // Its outputs are there on its next round: so is ours.
-                    if !devices.is_empty()
-                        && let Some(wake) = WAKE.get()
-                    {
-                        let _ = wake.send(());
+                    if !devices.is_empty() {
+                        let _ = wake.send(Wake::Reconcile);
                     }
                 } else if !devices_refused {
                     log::warn(
@@ -1796,111 +2247,148 @@ pub fn run_daemon() {
                     devices_refused = true;
                 }
             }
-            // Each monitor gets what it is to show, when it shows something else.
-            let showing: HashMap<String, PathBuf> = shown().into_iter().collect();
-            for (monitor, _, _) in outputs() {
-                // A renderer that hangs answers nothing more this round.
+            // Fetch outputs ONCE only when reconciling (file/compositor/device/restart change)
+            // instead of polling 4-5 IPC calls every idle round.
+            let pictures_pending = devices.iter().any(|device| {
+                device.enabled && pictures_told.get(&device.name) != Some(&format!("{:?}", device.picture()))
+            });
+            if !SILENT.get() && (wake_reconcile || wake_files || wake_compositor || pictures_pending) {
+                if let Some(current_outputs) = fetch_outputs() {
+                    let mut any_shown = false;
+                    for (monitor, current_wallpaper) in &current_outputs {
+                        // A renderer that hangs answers nothing more this round.
+                        if SILENT.get() {
+                            break;
+                        }
+                        // Set again while the renderer was loading: what this round read
+                        // is old, and the next round shows what was set last.
+                        if desktop::file_stamp(&desktop::desktop_file()) != d_stamp {
+                            break;
+                        }
+                        let want = wanted(&desktop, monitor);
+                        if want == *current_wallpaper {
+                            continue;
+                        }
+                        match want {
+                            Some(wallpaper) => {
+                                let key = (monitor.clone(), wallpaper.clone());
+                                if broken.contains_key(&key) {
+                                    continue;
+                                }
+                                // The monitor's look first: a wallpaper turned down to nothing
+                                // must not be heard for the moment between showing it and
+                                // being told how loud it is.
+                                let own = crate::props::own_names(&wallpaper);
+                                let mut values = properties_of(&wallpaper);
+                                values.retain(|name, _| !own.contains(name));
+                                for (key, value) in crate::props::look(&values) {
+                                    let _ = call(
+                                        json!({ "cmd": "set", "path": format!("outputs/{monitor}/look/{key}"), "value": value }),
+                                    );
+                                }
+                                let request = json!({ "cmd": "show", "wallpaper": wallpaper, "output": monitor, "properties": properties(&wallpaper) });
+                                log::info(format!(
+                                    "asking the renderer to show {} on {monitor}",
+                                    describe(&wallpaper)
+                                ));
+                                set_busy(Some(&Busy::Showing {
+                                    output: monitor.clone(),
+                                    wallpaper: wallpaper.clone(),
+                                }));
+                                let began = Instant::now();
+                                let answer = call(request);
+                                set_busy(None);
+                                match answer {
+                                    Ok(_) => {
+                                        any_shown = true;
+                                        log::info(format!(
+                                            "{monitor} shows {} (in {:.1} s)",
+                                            describe(&wallpaper),
+                                            began.elapsed().as_secs_f32()
+                                        ));
+                                        frozen.remove(monitor);
+                                        if devices.iter().any(|device| device.name == *monitor) {
+                                            // A device's picture is the device's own: told below.
+                                            pictures_told.remove(monitor);
+                                        } else {
+                                            // A video's alignment, as the user set it (else the setting).
+                                            let fill = properties(&wallpaper)
+                                                .get("alignment")
+                                                .and_then(crate::props::fill_of)
+                                                .map_or(Value::Null, Value::from);
+                                            let _ = call(
+                                                json!({ "cmd": "set", "path": format!("outputs/{monitor}/fill"), "value": fill }),
+                                            );
+                                        }
+                                    }
+                                    Err(_) if SILENT.get() => loading = Some(key),
+                                    Err(why) => {
+                                        log::warn(format!(
+                                            "the renderer did not show {} on {monitor}: {why}",
+                                            describe(&wallpaper)
+                                        ));
+                                        broken.insert(key, why);
+                                        // The monitor keeps what it showed; with nothing there,
+                                        // the user's own picture is better than a still.
+                                        if current_wallpaper.is_none() {
+                                            restore_images();
+                                        }
+                                    }
+                                }
+                            }
+                            None => {
+                                log::info(format!("{monitor} has nothing to show: it is cleared"));
+                                let _ = call(json!({ "cmd": "hide", "output": monitor }));
+                            }
+                        }
+                    }
+                    if any_shown {
+                        check_optimising = true;
+                    }
+                    // How each device shows its wallpaper (fill, zoom, shift): told when
+                    // it changed, and again after a wallpaper was put on the device.
+                    if !SILENT.get() {
+                        for device in devices
+                            .iter()
+                            .filter(|device| current_outputs.iter().any(|(name, _)| *name == device.name))
+                        {
+                            let now = format!("{:?}", device.picture());
+                            if pictures_told.get(&device.name) == Some(&now) {
+                                continue;
+                            }
+                            let all = device.picture().into_iter().all(|(key, value)| {
+                            call(json!({ "cmd": "set", "path": format!("outputs/{}/{key}", device.name), "value": value }))
+                                .is_ok()
+                        });
+                            if all {
+                                pictures_told.insert(device.name.clone(), now);
+                            }
+                        }
+                    }
+                    let missing_device = !devices_refused
+                        && devices.iter().any(|device| {
+                            device.enabled && !current_outputs.iter().any(|(name, _)| *name == device.name)
+                        });
+                    if current_outputs.is_empty() || missing_device {
+                        reconcile_missed = true;
+                    }
+                } else {
+                    reconcile_missed = true;
+                }
+            }
+            // Resume any monitor that was frozen before playback rules were turned off.
+            let resume_stale: Vec<String> = frozen
+                .iter()
+                .filter(|(monitor, was)| **was && !playbacks.iter().any(|(m, _)| m == *monitor))
+                .map(|(monitor, _)| monitor.clone())
+                .collect();
+            for monitor in resume_stale {
                 if SILENT.get() {
                     break;
                 }
-                // Set again while the renderer was loading: what this round read
-                // is old, and the next round shows what was set last.
-                if std::fs::metadata(desktop::desktop_file()).and_then(|m| m.modified()).ok() != desktop_stamp
-                {
-                    break;
-                }
-                let want = wanted(&desktop, &monitor);
-                if want.as_ref() == showing.get(&monitor) {
-                    continue;
-                }
-                match want {
-                    Some(wallpaper) => {
-                        let key = (monitor.clone(), wallpaper.clone());
-                        if broken.contains_key(&key) {
-                            continue;
-                        }
-                        // The monitor's look first: a wallpaper turned down to nothing
-                        // must not be heard for the moment between showing it and
-                        // being told how loud it is.
-                        let own = crate::props::own_names(&wallpaper);
-                        let mut values = properties_of(&wallpaper);
-                        values.retain(|name, _| !own.contains(name));
-                        for (key, value) in crate::props::look(&values) {
-                            let _ = call(
-                                json!({ "cmd": "set", "path": format!("outputs/{monitor}/look/{key}"), "value": value }),
-                            );
-                        }
-                        let request = json!({ "cmd": "show", "wallpaper": wallpaper, "output": monitor, "properties": properties(&wallpaper) });
-                        log::info(format!(
-                            "asking the renderer to show {} on {monitor}",
-                            describe(&wallpaper)
-                        ));
-                        set_busy(Some(&Busy::Showing {
-                            output: monitor.clone(),
-                            wallpaper: wallpaper.clone(),
-                        }));
-                        let began = Instant::now();
-                        let answer = call(request);
-                        set_busy(None);
-                        match answer {
-                            Ok(_) => {
-                                log::info(format!(
-                                    "{monitor} shows {} (in {:.1} s)",
-                                    describe(&wallpaper),
-                                    began.elapsed().as_secs_f32()
-                                ));
-                                frozen.remove(&monitor);
-                                if devices.iter().any(|device| device.name == monitor) {
-                                    // A device's picture is the device's own: told below.
-                                    pictures_told.remove(&monitor);
-                                } else {
-                                    // A video's alignment, as the user set it (else the setting).
-                                    let fill = properties(&wallpaper)
-                                        .get("alignment")
-                                        .and_then(crate::props::fill_of)
-                                        .map_or(Value::Null, Value::from);
-                                    let _ = call(
-                                        json!({ "cmd": "set", "path": format!("outputs/{monitor}/fill"), "value": fill }),
-                                    );
-                                }
-                            }
-                            Err(_) if SILENT.get() => loading = Some(key),
-                            Err(why) => {
-                                log::warn(format!(
-                                    "the renderer did not show {} on {monitor}: {why}",
-                                    describe(&wallpaper)
-                                ));
-                                broken.insert(key, why);
-                                // The monitor keeps what it showed; with nothing there,
-                                // the user's own picture is better than a still.
-                                if !showing.contains_key(&monitor) {
-                                    restore_images();
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        log::info(format!("{monitor} has nothing to show: it is cleared"));
-                        let _ = call(json!({ "cmd": "hide", "output": monitor }));
-                    }
-                }
-            }
-            // How each device shows its wallpaper (fill, zoom, shift): told when
-            // it changed, and again after a wallpaper was put on the device.
-            if !SILENT.get() {
-                let outputs: Vec<String> = outputs().into_iter().map(|(name, _, _)| name).collect();
-                for device in devices.iter().filter(|device| outputs.contains(&device.name)) {
-                    let now = format!("{:?}", device.picture());
-                    if pictures_told.get(&device.name) == Some(&now) {
-                        continue;
-                    }
-                    let all = device.picture().into_iter().all(|(key, value)| {
-                        call(json!({ "cmd": "set", "path": format!("outputs/{}/{key}", device.name), "value": value }))
-                            .is_ok()
-                    });
-                    if all {
-                        pictures_told.insert(device.name.clone(), now);
-                    }
+                if call(json!({ "cmd": "resume", "output": monitor })).is_ok() {
+                    log::info(format!("{monitor} plays again"));
+                    frozen.insert(monitor, false);
                 }
             }
             // A monitor under a fullscreen window keeps its frame: the scene
@@ -1925,8 +2413,8 @@ pub fn run_daemon() {
                     frozen.insert(monitor.clone(), freeze);
                 }
             }
-            // Videos made lighter: what the window says while it lasts.
-            if !SILENT.get() {
+            // Videos made lighter: polled only after a `show` or while active.
+            if !SILENT.get() && (optimising > 0 || check_optimising) {
                 let now = call(json!({ "cmd": "get", "path": "memory/optimising" }))
                     .ok()
                     .and_then(|n| n.as_u64())
@@ -1937,6 +2425,9 @@ pub fn run_daemon() {
                         n => format!("the renderer is re-encoding {n} video(s) into cheaper copies"),
                     });
                     optimising = now;
+                }
+                if now == 0 {
+                    check_optimising = false;
                 }
             }
         }
@@ -1952,6 +2443,12 @@ pub fn run_daemon() {
             let _ = child.wait();
             RENDERER.store(0, std::sync::atomic::Ordering::Relaxed);
             let _ = std::fs::remove_file(socket());
+            renderer_mode = None;
+            renderer_features = None;
+            optimising = 0;
+            check_optimising = false;
+            settings_sent.clear();
+            settings_unsupported.clear();
             short_lives += 1;
             set_busy(None);
             let why = "the renderer stopped answering and was killed: see `we-linux logs`".to_owned();
@@ -1997,7 +2494,45 @@ pub fn run_daemon() {
             }
             reported = Some(report);
         }
-        rest();
+
+        let idle_timeout = if reconcile_missed {
+            Duration::from_secs(1)
+        } else if settings.playback_audio != "run"
+            || optimising > 0
+            || (live && !hidden && renderer.is_none() && short_lives < SHORT_LIVES)
+        {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_secs(10)
+        };
+        wake_files = false;
+        wake_compositor = false;
+        wake_reconcile = reconcile_missed;
+        if let Ok(first) = woken.recv_timeout(idle_timeout) {
+            let mut apply = |event: Wake| match event {
+                Wake::Files => wake_files = true,
+                Wake::Compositor => wake_compositor = true,
+                Wake::Reconcile => wake_reconcile = true,
+                Wake::Stop => {}
+            };
+            apply(first);
+            if first != Wake::Stop {
+                // Short coalesce for compositor bursts (120 ms) or paired file writes (30 ms).
+                let debounce = if first == Wake::Compositor {
+                    Duration::from_millis(120)
+                } else {
+                    Duration::from_millis(30)
+                };
+                std::thread::sleep(debounce);
+                for more in woken.try_iter() {
+                    apply(more);
+                }
+            }
+        } else {
+            // Periodic safety reconcile catches late-configuring monitors,
+            // hotplugs on non-watching compositors, or out-of-band changes.
+            wake_reconcile = true;
+        }
     }
 }
 
@@ -2134,8 +2669,9 @@ pub fn summary() -> String {
     }
     match call(json!({ "cmd": "version" })) {
         Ok(version) => {
+            let mode = version["renderer"].as_str().map_or_else(String::new, |r| format!(" ({r})"));
             out.push(format!(
-                "renderer: running, {} on {}",
+                "renderer: running, {}{mode} on {}",
                 version["version"].as_str().unwrap_or("?"),
                 version["gpu"].as_str().unwrap_or("?")
             ));
@@ -2144,12 +2680,16 @@ pub fn summary() -> String {
             }
             if let Ok(memory) = call(json!({ "cmd": "get", "path": "memory" })) {
                 let mb = |key: &str| memory[key].as_f64().unwrap_or(0.0) / 1048576.0;
-                out.push(format!(
+                let mut line = format!(
                     "  video memory: textures {:.0} MB, buffers {:.0} MB, video {:.0} MB",
                     mb("textures"),
                     mb("buffers"),
                     mb("video")
-                ));
+                );
+                if memory["shm"].is_number() {
+                    line.push_str(&format!(", shm {:.0} MB", mb("shm")));
+                }
+                out.push(line);
             }
         }
         Err(why) => out.push(format!("renderer: {why}")),
@@ -2631,5 +3171,129 @@ mod tests {
         }
         let status = command.status().unwrap();
         assert_eq!(std::os::unix::process::ExitStatusExt::signal(&status), Some(SIGTERM));
+    }
+
+    #[test]
+    fn told_gates_new_keys_by_features_and_disables_hw_video_in_cpu_mode() {
+        let settings = Settings {
+            renderer: "cpu".into(),
+            video_gpu: true,
+            render_scale: 75,
+            pause_vram: false,
+            cpu_threads: 4,
+            ..Settings::default()
+        };
+        let empty = HashSet::new();
+        let old_keys = told(&settings, false, &empty);
+        assert_eq!(old_keys.len(), 5);
+        assert!(old_keys.contains(&("video_hardware", json!(false))));
+
+        let features: HashSet<String> =
+            ["cpu-renderer", "render-scale", "pause-vram"].into_iter().map(str::to_owned).collect();
+        let full = told(&settings, false, &features);
+        assert!(full.contains(&("render_scale", json!(0.75))));
+        assert!(full.contains(&("pause_vram", json!(false))));
+        assert!(full.contains(&("cpu_threads", json!(4))));
+    }
+
+    #[test]
+    fn send_changed_settings_diffs_per_key_and_remembers_unsupported() {
+        let wanted = vec![("fps", json!(60)), ("render_scale", json!(0.75)), ("pause_vram", json!(true))];
+        let mut sent = HashMap::from([("fps", json!(60))]);
+        let mut unsupported = HashSet::new();
+        let mut calls = Vec::new();
+        let (applied, failed) = send_changed_settings(&wanted, &mut sent, &mut unsupported, |k, v| {
+            calls.push((k, v.clone()));
+            if k == "pause_vram" { Err("there is no setting \"pause_vram\"".into()) } else { Ok(()) }
+        });
+        assert!(!failed);
+        assert_eq!(calls, vec![("render_scale", json!(0.75)), ("pause_vram", json!(true))]);
+        assert_eq!(applied, vec![("render_scale", json!(0.75))]);
+        assert!(unsupported.contains("pause_vram"));
+
+        // Second pass with identical values sends nothing (neither sent nor unsupported).
+        let mut second_calls = 0;
+        let (applied2, failed2) = send_changed_settings(&wanted, &mut sent, &mut unsupported, |_, _| {
+            second_calls += 1;
+            Ok(())
+        });
+        assert!(!failed2 && applied2.is_empty() && second_calls == 0);
+    }
+
+    #[test]
+    fn parse_outputs_extracts_names_and_wallpapers() {
+        let tree = json!({
+            "DP-1": { "size": [2560, 1440], "wallpaper": { "path": "/w/rain" } },
+            "DP-2": { "size": [1920, 1080], "wallpaper": null }
+        });
+        let mut parsed = parse_outputs(&tree);
+        parsed.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(parsed, vec![("DP-1".into(), Some(PathBuf::from("/w/rain"))), ("DP-2".into(), None),]);
+    }
+
+    #[test]
+    fn classify_inotify_events_routes_config_playlist_and_ignores_temp_files() {
+        let make = |mask: u32, name: &[u8]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let ev = InotifyEvent { wd: 1, mask, cookie: 0, len: name.len() as u32 };
+            let bytes = unsafe {
+                std::slice::from_raw_parts((&raw const ev).cast::<u8>(), std::mem::size_of::<InotifyEvent>())
+            };
+            out.extend_from_slice(bytes);
+            out.extend_from_slice(name);
+            out
+        };
+        assert_eq!(classify_inotify_events(&make(IN_MOVED_TO, b"settings.json\0\0\0")), (true, false, false));
+        assert_eq!(
+            classify_inotify_events(&make(IN_CLOSE_WRITE, b"playlist.json\0\0\0")),
+            (false, true, false)
+        );
+        assert_eq!(
+            classify_inotify_events(&make(IN_CLOSE_WRITE, b"settings.part\0\0\0")),
+            (false, false, false)
+        );
+        assert_eq!(classify_inotify_events(&make(IN_DELETE_SELF, b"")), (true, true, true));
+        assert_eq!(classify_inotify_events(&make(IN_Q_OVERFLOW, b"")), (true, true, false));
+    }
+
+    #[test]
+    fn playback_need_and_renderer_restart_match_settings() {
+        let mut settings = Settings {
+            playback_focus: "run".into(),
+            playback_maximized: "run".into(),
+            playback_fullscreen: "run".into(),
+            playback_sleep: "run".into(),
+            ..Settings::default()
+        };
+        assert_eq!(playback_need(&settings), Need::default());
+        assert!(!playback_need(&settings).any());
+
+        settings.playback_fullscreen = "pause".into();
+        assert_eq!(
+            playback_need(&settings),
+            Need { focus: false, covered: true, sleep: false, monitors: false }
+        );
+        settings.playback_fullscreen = "run".into();
+        for mode in ["pause", "pauseall", "stop"] {
+            settings.playback_audio = mode.into();
+            assert_eq!(
+                playback_need(&settings),
+                Need { focus: false, covered: false, sleep: false, monitors: true }
+            );
+            assert!(playback_need(&settings).any());
+        }
+        settings.playback_audio = "mute".into();
+        assert_eq!(playback_need(&settings), Need::default());
+
+        assert!(!needs_renderer_restart(None, &settings));
+        assert!(!needs_renderer_restart(Some("gpu"), &settings));
+        let mut next = settings.clone();
+        assert!(!settings_recovery(&settings, &next));
+        next.render_scale = 75;
+        assert!(settings_recovery(&settings, &next));
+        settings.renderer = "cpu".into();
+        assert!(needs_renderer_restart(Some("gpu"), &settings));
+        assert!(!needs_renderer_restart(Some("cpu"), &settings));
+        assert!(settings_recovery(&next, &settings));
     }
 }

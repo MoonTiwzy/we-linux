@@ -60,10 +60,6 @@ export component Tile inherits Rectangle {
     callback activated;
     /// The right button, where it was pressed.
     callback context(length, length);
-    drop-shadow-offset-x: 2px;
-    drop-shadow-offset-y: 2px;
-    drop-shadow-blur: 3px;
-    drop-shadow-color: #00000066;
     Rectangle {
         clip: true;
         Image {
@@ -161,8 +157,8 @@ export component Tile inherits Rectangle {
         }
     }
     Rectangle {
-        border-width: root.selected || root.item.picked ? 3px : ta.has-hover ? 1px : 0;
-        border-color: root.selected || root.item.picked ? Theme.primary : #71a3f8cc;
+        border-width: root.selected || root.item.picked ? 3px : 1px;
+        border-color: root.selected || root.item.picked ? Theme.primary : ta.has-hover ? #71a3f8cc : #00000080;
     }
     ta := TouchArea {
         // The keys held when the button went down: `clicked` does not tell them.

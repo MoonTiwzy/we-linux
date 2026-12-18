@@ -62,6 +62,18 @@ fn playback_choices(row: Row, several: bool) -> Vec<&'static str> {
 
 const FILLS: [&str; 3] = ["cover", "contain", "stretch"];
 const SHAPES: [&str; 2] = ["rect", "circle"];
+const RENDERERS: [&str; 2] = ["gpu", "cpu"];
+const SCALES: [i32; 3] = [100, 75, 50];
+
+fn scale_index(scale: i32) -> i32 {
+    if scale <= 50 {
+        2
+    } else if scale <= 75 {
+        1
+    } else {
+        0
+    }
+}
 
 /// A device as the settings' editor holds it.
 pub(super) fn device_entry(device: &Device) -> DeviceEntry {
@@ -197,6 +209,9 @@ impl App {
             several: multi,
             fps: settings.fps,
             texture: i32::from(settings.texture_half),
+            renderer: i32::from(settings.renderer_mode() == "cpu"),
+            render_scale: scale_index(settings.render_scale),
+            pause_vram: settings.pause_vram,
             autostart: desktop::autostart(),
             language: i32::from(lang::russian()),
             still: settings.still,
@@ -345,12 +360,23 @@ impl App {
             playback_audio: choice(Row::Audio, values.playing),
             playback_sleep: choice(Row::Sleep, values.sleep),
             texture_half: values.texture == 1,
+            renderer: RENDERERS[values.renderer.clamp(0, 1) as usize].to_owned(),
+            render_scale: SCALES[values.render_scale.clamp(0, 2) as usize],
+            pause_vram: values.pause_vram,
             still: values.still,
-            ..Settings::load()
+            ..before.clone()
         };
-        if settings != Settings::load() {
+        if settings != before {
+            let restarted = before.renderer_mode() != settings.renderer_mode();
             let result = settings.save().and_then(|()| engine::ensure_daemon());
-            self.report(result, t("Settings applied", "Настройки применены"));
+            self.report(
+                result,
+                if restarted {
+                    t("Settings applied: restarting renderer", "Настройки применены: перезапуск рендерера")
+                } else {
+                    t("Settings applied", "Настройки применены")
+                },
+            );
             self.show_monitors();
         }
         if let Some(note) = autostart.or(unfinished) {
@@ -399,5 +425,17 @@ mod tests {
         assert_eq!(playback_choices(Row::Focus, true), ["run", "mute", "pause", "pauseall"]);
         assert_eq!(playback_choices(Row::Audio, true), ["run", "mute", "pause"]);
         assert_eq!(playback_choices(Row::Sleep, true), ["run", "pause", "stop"]);
+    }
+
+    #[test]
+    fn scale_and_renderer_indices_round_trip() {
+        for (idx, scale) in SCALES.iter().enumerate() {
+            assert_eq!(scale_index(*scale), idx as i32);
+        }
+        assert_eq!(scale_index(25), 2);
+        assert_eq!(scale_index(60), 1);
+        assert_eq!(scale_index(90), 0);
+        assert_eq!(RENDERERS[0], "gpu");
+        assert_eq!(RENDERERS[1], "cpu");
     }
 }
